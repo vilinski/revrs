@@ -1,0 +1,199 @@
+//! The claude CLI in print mode, decoded from its stream-json output.
+
+use super::proc::{self, Lines, Live, Spec};
+use super::{EvKind, Opts, Request, RunResult, Runner, Sink, narration_contract};
+use crate::util::{clamp, flatten, tool_arg};
+use serde_json::Value;
+
+/// The tool `--json-schema` forces the model through. It is plumbing, never work.
+const SCHEMA_TOOL: &str = "StructuredOutput";
+
+pub struct Claude {
+    pub opts: Opts,
+}
+
+impl Claude {
+    /// The three context-trimming flags — the `--tools` allowlist, `--strict-mcp-config` with no
+    /// `--mcp-config`, and `--setting-sources project` — cut what a reviewer carries before it reads
+    /// anything. `--tools` is variadic, so it is one argv element; it also drops Edit, Write and Task.
+    /// `--include-partial-messages` is there for the idle watchdog: without it a large StructuredOutput
+    /// call arrives as one line written after it is complete, and the stream goes quiet past the idle
+    /// timeout with the agent working.
+    fn args(req: &Request<'_>) -> Vec<String> {
+        let mut argv: Vec<String> = [
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "auto",
+            "--tools=Bash,Read,Grep,Glob,WebFetch,WebSearch",
+            "--strict-mcp-config",
+            "--setting-sources",
+            "project",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--include-partial-messages",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (flag, val) in [("--model", req.model), ("--effort", req.effort), ("--json-schema", req.schema.unwrap_or(""))] {
+            if !val.is_empty() {
+                argv.extend([flag.to_string(), val.to_string()]);
+            }
+        }
+        argv
+    }
+}
+
+impl Runner for Claude {
+    fn run(&self, mut req: Request<'_>, sink: Sink<'_>) -> Result<RunResult, String> {
+        let mut prompt = req.prompt.to_string();
+        if self.opts.narrate {
+            prompt += narration_contract(req.schema);
+        }
+        let mut res = RunResult::default();
+        let mut lines = Lines::default();
+        let spec = Spec { bin: "claude", argv: Self::args(&req), env: vec![], stdin: prompt, cancel: req.cancel, tee: req.raw.take() };
+        let out = {
+            let mut handle = |line: &str| event(line, &mut res, sink);
+            let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|_| {});
+            lines.finish(&mut handle);
+            out?
+        };
+        if out.exit_code != 0 {
+            sink(EvKind::Finished, format!("exit {}", out.exit_code));
+        }
+        res.raw = out.raw;
+        res.exit_code = out.exit_code;
+        res.idle_timed_out = out.idle_timed_out;
+        Ok(res)
+    }
+}
+
+/// Consumes one stream line. A line that fails to decode is skipped: a truncated stream must degrade to
+/// a partial result rather than fail the run.
+fn event(line: &str, res: &mut RunResult, sink: Sink<'_>) {
+    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else { return };
+    match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+        "assistant" => {
+            let blocks = ev.pointer("/message/content").and_then(Value::as_array).cloned().unwrap_or_default();
+            let of = |kind: &str| {
+                blocks.iter().filter(move |b| b.get("type").and_then(Value::as_str) == Some(kind)).cloned().collect::<Vec<_>>()
+            };
+            // two separate questions about one turn: what the model said, and whether it is alive
+            if let Some(text) =
+                of("text").iter().map(|b| flatten(b.get("text").and_then(Value::as_str).unwrap_or(""))).find(|t| !t.is_empty())
+            {
+                sink(EvKind::Activity, clamp(&text));
+            }
+            let tool = of("tool_use").into_iter().find(|b| {
+                let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                !name.is_empty() && name != SCHEMA_TOOL
+            });
+            if let Some(b) = tool {
+                let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                let arg = b.get("input").map(tool_arg).unwrap_or_default();
+                sink(EvKind::Progress, if arg.is_empty() { name.to_string() } else { format!("{name} {arg}") });
+            }
+        }
+        "rate_limit_event" => {
+            let Some(status) = ev.pointer("/rate_limit_info/status").and_then(Value::as_str) else { return };
+            res.rate_limit = status.to_string();
+            // allowed_warning rides along on a successful response; only rejected is a refusal
+            res.rate_limited = status == "rejected";
+            if res.rate_limited {
+                sink(EvKind::RateLimit, status.to_string());
+            }
+        }
+        "result" => {
+            // a refused tool call is reported, never swallowed: the agent works around it silently and
+            // the review narrows without anything else saying so
+            if let Some(denials) = ev.get("permission_denials").and_then(Value::as_array).filter(|d| !d.is_empty()) {
+                let mut names: Vec<String> = Vec::new();
+                for d in denials {
+                    let mut name = d.get("tool_name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let cmd = flatten(d.pointer("/tool_input/command").and_then(Value::as_str).unwrap_or(""));
+                    if !cmd.is_empty() {
+                        name = format!("{name} {}", clamp(&cmd));
+                    }
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                sink(EvKind::Info, clamp(&format!("denied {} tool call(s): {}", denials.len(), names.join(", "))));
+            }
+            res.structured = ev.get("structured_output").filter(|v| !v.is_null()).map(Value::to_string);
+            // what ran rather than what was asked for: --model can be silently ignored. The busiest
+            // entry wins, the name breaking ties so the answer does not depend on map order.
+            if let Some(usage) = ev.get("modelUsage").and_then(Value::as_object) {
+                let mut best: Option<(&String, i64)> = None;
+                for (name, u) in usage {
+                    let out = u.get("outputTokens").and_then(Value::as_i64).unwrap_or(0);
+                    if best.is_none_or(|(b, n)| out > n || (out == n && name < b)) {
+                        best = Some((name, out));
+                    }
+                }
+                res.actual_model = best.map(|(n, _)| n.clone()).unwrap_or_default();
+            }
+            // the run's whole footprint, cache included; the CLI reports it, so nothing is estimated
+            let n = |k: &str| ev.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
+            res.usage = crate::finding::Usage {
+                input: n("input_tokens"),
+                output: n("output_tokens"),
+                cache_read: n("cache_read_input_tokens"),
+                cache_write: n("cache_creation_input_tokens"),
+            };
+            res.tokens = res.usage.total();
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn recorded_stream_decodes() {
+        let events = Mutex::new(Vec::new());
+        let sink = |k: EvKind, t: String| events.lock().unwrap().push((k, t));
+        let mut res = RunResult::default();
+        for line in include_str!("../../tests/fixtures/claude-clean.jsonl").lines() {
+            event(line, &mut res, &sink);
+        }
+        let out: Value = serde_json::from_str(res.structured.as_deref().expect("the result event carries the answer")).unwrap();
+        assert!(out["findings"].is_array());
+        assert!(res.tokens > 0);
+        assert!(res.actual_model.starts_with("claude-"), "{}", res.actual_model);
+        let ev = events.lock().unwrap();
+        assert!(ev.iter().any(|(k, _)| *k == EvKind::Activity));
+        assert!(ev.iter().any(|(k, t)| *k == EvKind::Progress && t.starts_with("Read ")));
+        assert!(!ev.iter().any(|(_, t)| t.contains(SCHEMA_TOOL)), "the schema tool is plumbing, not progress");
+    }
+
+    #[test]
+    fn rate_limit_and_null_output() {
+        let sink = |_: EvKind, _: String| {};
+        let mut res = RunResult::default();
+        event(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#, &mut res, &sink);
+        assert!(!res.rate_limited);
+        event(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#, &mut res, &sink);
+        assert!(res.rate_limited);
+        event(r#"{"type":"result","structured_output":null}"#, &mut res, &sink);
+        assert!(res.structured.is_none());
+        event("not json", &mut res, &sink);
+    }
+
+    #[test]
+    fn argv_shape() {
+        let cancel = crate::util::Cancel::new();
+        let req = Request { prompt: "", model: "opus", effort: "high", schema: Some("{}"), raw: None, cancel: &cancel };
+        let argv = Claude::args(&req);
+        assert!(argv.contains(&"--tools=Bash,Read,Grep,Glob,WebFetch,WebSearch".to_string()));
+        assert_eq!(argv[argv.len() - 6..], ["--model", "opus", "--effort", "high", "--json-schema", "{}"]);
+        let bare = Request { prompt: "", model: "", effort: "", schema: None, raw: None, cancel: &cancel };
+        assert!(!Claude::args(&bare).iter().any(|a| a == "--model" || a == "--json-schema"));
+    }
+}

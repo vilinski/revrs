@@ -1,0 +1,339 @@
+//! The machinery every executor shares: start, idle and hard watchdogs, the verbatim tee and
+//! process-group teardown.
+
+use super::Opts;
+use crate::util::Cancel;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Bounds one stream line. A result event carrying structured output runs well past 64k, and a line
+/// with no end must not grow without limit.
+const MAX_LINE_BYTES: usize = 8 << 20;
+/// How long a process group gets between SIGTERM and SIGKILL. A normal exit never pays it.
+const KILL_GRACE: Duration = Duration::from_millis(200);
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+const STOP_IDLE: u8 = 1;
+const STOP_HARD: u8 = 2;
+const STOP_CANCEL: u8 = 3;
+
+/// The run's liveness clock. Anything that proves the process is alive touches it: a stdout read, a
+/// stderr line, or — for codex, which writes to neither for minutes — its rollout file advancing.
+#[derive(Clone)]
+pub struct Live {
+    start: Instant,
+    last_ms: Arc<AtomicU64>,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self { start: Instant::now(), last_ms: Arc::new(AtomicU64::new(0)) }
+    }
+}
+
+impl Live {
+    pub fn touch(&self) {
+        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    fn idle_for(&self) -> Duration {
+        self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::Relaxed)))
+    }
+}
+
+/// The per-run wiring beyond the executor's own options.
+pub struct Spec<'a> {
+    pub bin: &'a str,
+    pub argv: Vec<String>,
+    /// Appended to the scrubbed environment, for a CLI whose per-run settings travel there.
+    pub env: Vec<(String, String)>,
+    pub stdin: String,
+    pub cancel: &'a Cancel,
+    pub tee: Option<Box<dyn Write + Send>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub raw: String,
+    pub exit_code: i32,
+    pub idle_timed_out: bool,
+}
+
+/// The binary to start for an executor: `REVRS_<NAME>_BIN` when set, else the name on PATH. The
+/// override is how a wrapper that adds `--settings` is slotted in, and how tests avoid a real model.
+pub fn binary(name: &str) -> String {
+    std::env::var(format!("REVRS_{}_BIN", name.to_uppercase())).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| name.into())
+}
+
+/// Runs one supervised process to completion. `on_stdout` sees every chunk after it was teed;
+/// `on_stderr` sees every stderr line. Stderr is always drained: an unread pipe fills and blocks the child.
+///
+/// Returns `Err` when the process could not start, the run was canceled, the hard timeout fired or the
+/// tee failed. An idle timeout and a non-zero exit come back on the outcome instead.
+pub fn run(
+    opts: &Opts,
+    mut spec: Spec<'_>,
+    live: &Live,
+    on_stdout: &mut dyn FnMut(&[u8]),
+    on_stderr: &(dyn Fn(&str) + Sync),
+) -> Result<Outcome, String> {
+    let bin = binary(spec.bin);
+    let mut cmd = Command::new(&bin);
+    cmd.args(&spec.argv).current_dir(&opts.workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    scrub(&mut cmd, opts.preserve_api_key);
+    cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
+    // SAFETY: setsid is async-signal-safe and touches no memory. A new session rather than a new
+    // group: a descendant touching terminal I/O would otherwise stop the whole group with SIGTTIN.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("start {bin}: {e}"))?;
+    let pgid = child.id() as i32;
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+
+    let done = AtomicBool::new(false);
+    let killed = AtomicBool::new(false);
+    let stop = AtomicU8::new(0);
+    let started = Instant::now();
+    live.touch();
+    let prompt = std::mem::take(&mut spec.stdin);
+    let mut tee_err: Option<String> = None;
+    let mut raw: Vec<u8> = Vec::new();
+
+    let status = std::thread::scope(|s| {
+        // the prompt is written from its own thread: one longer than the pipe buffer would otherwise
+        // block here while the child blocks writing output nobody is reading yet
+        s.spawn(|| {
+            if let Some(mut w) = stdin.take() {
+                let _ = w.write_all(prompt.as_bytes());
+            }
+        });
+        s.spawn(|| {
+            let mut r = BufReader::new(stderr);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match (&mut r).take(MAX_LINE_BYTES as u64).read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        live.touch();
+                        on_stderr(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']));
+                    }
+                }
+            }
+        });
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let why = if spec.cancel.is_set() {
+                    STOP_CANCEL
+                } else if !opts.hard_timeout.is_zero() && started.elapsed() >= opts.hard_timeout {
+                    STOP_HARD
+                } else if !opts.idle_timeout.is_zero() && live.idle_for() >= opts.idle_timeout {
+                    STOP_IDLE
+                } else {
+                    std::thread::sleep(WATCH_INTERVAL);
+                    continue;
+                };
+                stop.store(why, Ordering::SeqCst);
+                kill_group(pgid, &killed);
+                break;
+            }
+        });
+
+        let mut buf = vec![0u8; 32 << 10];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Some(w) = spec.tee.as_mut() {
+                        if let Err(e) = w.write_all(&buf[..n]) {
+                            tee_err.get_or_insert(format!("tee raw output: {e}"));
+                        }
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    live.touch();
+                    on_stdout(&buf[..n]);
+                }
+            }
+        }
+        let status = child.wait();
+        done.store(true, Ordering::SeqCst);
+        // killed even on a normal exit: that is what reaps the subagents and MCP servers a model CLI
+        // leaves behind, and what closes a stderr pipe one of them still holds
+        kill_group(pgid, &killed);
+        status
+    });
+
+    if let Some(w) = spec.tee.as_mut() {
+        if let Err(e) = w.flush() {
+            tee_err.get_or_insert(format!("flush raw output: {e}"));
+        }
+    }
+    let out = Outcome {
+        raw: String::from_utf8_lossy(&raw).into_owned(),
+        exit_code: status.ok().and_then(|s| s.code()).unwrap_or(-1),
+        idle_timed_out: stop.load(Ordering::SeqCst) == STOP_IDLE,
+    };
+    match stop.load(Ordering::SeqCst) {
+        STOP_CANCEL => Err(format!("{} run stopped: {}", spec.bin, spec.cancel.cause())),
+        STOP_HARD => Err(format!("{} run stopped: hard timeout", spec.bin)),
+        _ => match tee_err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        },
+    }
+}
+
+/// Drops the variables that break or misroute a child model CLI. CLAUDECODE always goes: revrs normally
+/// runs inside a coding session and the child refuses to start as a nested one.
+fn scrub(cmd: &mut Command, preserve_api_key: bool) {
+    cmd.env_remove("CLAUDECODE");
+    if !preserve_api_key {
+        cmd.env_remove("ANTHROPIC_API_KEY");
+    }
+}
+
+/// Signals the whole group, not just the direct child. A group that is already gone needs no grace
+/// delay, and every normal exit takes that path.
+fn kill_group(pgid: i32, killed: &AtomicBool) {
+    if killed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // SAFETY: plain signal delivery to a process group this process started.
+    unsafe {
+        if libc::kill(-pgid, libc::SIGTERM) != 0 {
+            return;
+        }
+        std::thread::sleep(KILL_GRACE);
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+/// Splits a chunked byte stream into lines. A partial last line is held until its newline arrives, or
+/// until `finish` flushes it: a truncated stream must still surface what it carried.
+#[derive(Default)]
+pub struct Lines {
+    buf: Vec<u8>,
+}
+
+impl Lines {
+    pub fn feed(&mut self, chunk: &[u8], f: &mut dyn FnMut(&str)) {
+        self.buf.extend_from_slice(chunk);
+        let mut start = 0;
+        while let Some(i) = self.buf[start..].iter().position(|b| *b == b'\n') {
+            f(String::from_utf8_lossy(&self.buf[start..start + i]).trim_end_matches('\r'));
+            start += i + 1;
+        }
+        self.buf.drain(..start);
+        if self.buf.len() > MAX_LINE_BYTES {
+            self.buf.clear();
+        }
+    }
+
+    pub fn finish(&mut self, f: &mut dyn FnMut(&str)) {
+        if !self.buf.is_empty() {
+            f(String::from_utf8_lossy(&self.buf).trim_end_matches('\r'));
+            self.buf.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    fn opts(idle_ms: u64, hard_ms: u64) -> Opts {
+        Opts {
+            idle_timeout: Duration::from_millis(idle_ms),
+            hard_timeout: Duration::from_millis(hard_ms),
+            codex_sandbox: String::new(),
+            workdir: PathBuf::from("/"),
+            preserve_api_key: false,
+            narrate: false,
+        }
+    }
+
+    fn sh<'a>(script: &str, stdin: &str, cancel: &'a Cancel) -> Spec<'a> {
+        Spec { bin: "sh", argv: vec!["-c".into(), script.into()], env: vec![], stdin: stdin.into(), cancel, tee: None }
+    }
+
+    #[test]
+    fn lines_hold_a_partial_tail() {
+        let mut got = Vec::new();
+        let mut l = Lines::default();
+        l.feed(b"a\nb", &mut |s| got.push(s.to_string()));
+        l.feed(b"c\r\nd", &mut |s| got.push(s.to_string()));
+        assert_eq!(got, vec!["a", "bc"]);
+        l.finish(&mut |s| got.push(s.to_string()));
+        assert_eq!(got.last().unwrap(), "d");
+    }
+
+    #[test]
+    fn echoes_stdin_and_reports_exit_and_stderr() {
+        let cancel = Cancel::new();
+        let errs = Mutex::new(Vec::new());
+        let mut out = Vec::new();
+        let big = "x".repeat(200_000); // longer than a pipe buffer
+        let res =
+            run(&opts(0, 0), sh("cat; echo oops >&2; exit 3", &big, &cancel), &Live::default(), &mut |c| out.extend_from_slice(c), &|l| {
+                errs.lock().unwrap().push(l.to_string())
+            })
+            .unwrap();
+        assert_eq!(res.exit_code, 3);
+        assert_eq!(res.raw.len(), 200_000);
+        assert_eq!(out.len(), 200_000);
+        assert_eq!(*errs.lock().unwrap(), vec!["oops"]);
+        assert!(!res.idle_timed_out);
+    }
+
+    #[test]
+    fn idle_timeout_kills_the_group_and_keeps_partial_output() {
+        let cancel = Cancel::new();
+        let t = Instant::now();
+        // the grandchild holds the pipes open; only a group kill ends this
+        let res =
+            run(&opts(300, 0), sh("echo partial; (sleep 30 &) ; sleep 30", "", &cancel), &Live::default(), &mut |_| {}, &|_| {}).unwrap();
+        assert!(res.idle_timed_out);
+        assert_eq!(res.raw, "partial\n");
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn hard_timeout_and_cancel_are_errors() {
+        let cancel = Cancel::new();
+        let err = run(&opts(0, 200), sh("sleep 30", "", &cancel), &Live::default(), &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(err.contains("hard timeout"), "{err}");
+        cancel.cancel();
+        let err = run(&opts(0, 0), sh("sleep 30", "", &cancel), &Live::default(), &mut |_| {}, &|_| {}).unwrap_err();
+        assert!(err.contains("interrupt"), "{err}");
+        assert!(
+            run(&opts(0, 0), Spec { bin: "/no/such/bin", ..sh("", "", &Cancel::new()) }, &Live::default(), &mut |_| {}, &|_| {}).is_err()
+        );
+    }
+
+    #[test]
+    fn scrubs_the_environment() {
+        // read off the command rather than by mutating this process's environment under other tests
+        let removed = |preserve: bool| {
+            let mut cmd = Command::new("true");
+            scrub(&mut cmd, preserve);
+            cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(removed(false), vec!["ANTHROPIC_API_KEY", "CLAUDECODE"]);
+        assert_eq!(removed(true), vec!["CLAUDECODE"]);
+        let cancel = Cancel::new();
+        let mut spec = sh("echo \"[$EXTRA]\"", "", &cancel);
+        spec.env.push(("EXTRA".into(), "e".into()));
+        assert_eq!(run(&opts(0, 0), spec, &Live::default(), &mut |_| {}, &|_| {}).unwrap().raw, "[e]\n");
+    }
+}

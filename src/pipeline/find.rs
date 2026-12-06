@@ -1,0 +1,305 @@
+//! The find stage: every roster entry runs its own process and returns structured findings.
+
+use super::{Ctx, Event, K_DEGRADED, K_DONE, K_FINDINGS, K_RETRIED, K_STARTED, MAX_ATTEMPTS};
+use crate::exec::{Request, RunResult};
+use crate::finding::{self, Finding, Report, SourceStat, SourceStatus, Stage};
+use crate::prompt::AgentSpec;
+use crate::task;
+use std::time::Duration;
+
+/// One agent's outcome. It carries the spec because the report needs the roster entry alongside what
+/// the process actually did.
+pub(super) struct Source {
+    pub spec: AgentSpec,
+    pub findings: Vec<Finding>,
+    pub stat: SourceStat,
+    pub err: Option<String>,
+}
+
+impl Source {
+    pub fn ok(&self) -> bool {
+        self.err.is_none()
+    }
+}
+
+pub(super) fn run(ctx: &Ctx<'_>) -> Result<Vec<Source>, String> {
+    let roster = &ctx.cfg.roster;
+    if roster.is_empty() {
+        return Err("roster is empty".into());
+    }
+    // collected in roster order however the agents finish, so two runs of one roster do not produce
+    // diff-noisy reports
+    let out: Vec<Source> = std::thread::scope(|s| {
+        let handles: Vec<_> = roster.iter().enumerate().map(|(i, spec)| s.spawn(move || agent(ctx, spec, i))).collect();
+        handles.into_iter().map(|h| h.join().expect("an agent thread does not panic")).collect()
+    });
+    if out.iter().any(Source::ok) {
+        return Ok(out);
+    }
+    // a clean empty report would tell a scripted caller the code is fine
+    Err("every source degraded, no review to report".into())
+}
+
+/// Runs one roster entry, retrying once when the first launch fails in a way a second might survive.
+fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
+    let cfg = ctx.cfg;
+    let mut src = Source {
+        spec: spec.clone(),
+        findings: vec![],
+        err: None,
+        stat: SourceStat {
+            name: spec.name.clone(),
+            lenses: spec.lenses.clone(),
+            executor: spec.runner.executor.clone(),
+            requested_model: spec.runner.model.clone(),
+            effort: spec.runner.effort.clone(),
+            ..Default::default()
+        },
+    };
+    let degrade = |mut src: Source, err: String| {
+        ctx.emit(Event::new(K_DEGRADED, &src.spec.name, err.clone()));
+        src.err = Some(err);
+        src
+    };
+
+    let text = match cfg.set.compose_agent(cfg.profile, spec, &cfg.compose) {
+        Ok(t) => t,
+        Err(e) => {
+            if index == 0 {
+                // a leader that never launches must not hold the rest of the roster for the whole delay
+                ctx.stagger.leader_started();
+            }
+            return degrade(src, e);
+        }
+    };
+    // archived post-substitution, exactly the bytes the process receives, the executor's own appended
+    // contract included: a reflection agent cannot judge a lens it cannot read
+    ctx.save(
+        &format!("{}/{}.md", task::AGENT_PROMPT_DIR, spec.name),
+        format!("{text}{}", ctx.schema_suffix(&spec.runner.executor, Stage::Find)).as_bytes(),
+    );
+
+    if let Err(e) = ctx.stagger.acquire(index, &cfg.cancel) {
+        return degrade(src, e);
+    }
+    // started means running, and is emitted after the slot is acquired for that reason
+    ctx.emit(Event::new(K_STARTED, &spec.name, spec.lenses.join(", ")));
+
+    let mut fault = String::new();
+    for n in 0..MAX_ATTEMPTS {
+        let result = attempt(ctx, spec, &text, index == 0, n);
+        if index == 0 {
+            // the leader's first attempt is over, whatever came of it: holding the rest of the roster
+            // back for the remainder of the stagger delay would be waiting on a process that is gone
+            ctx.stagger.leader_started();
+        }
+        if let Ok(r) = &result {
+            src.stat.tokens += r.tokens;
+            src.stat.usage.add(r.usage);
+            if !r.actual_model.is_empty() {
+                src.stat.actual_model = r.actual_model.clone();
+            }
+        }
+        match judge(&spec.name, result) {
+            Ok(payload) => {
+                ctx.stagger.release();
+                return match parse(spec, &payload, &cfg.workdir) {
+                    Ok(list) => {
+                        ctx.emit(Event::new(K_FINDINGS, &spec.name, "").with(&list));
+                        ctx.emit(Event::new(K_DONE, &spec.name, format!("{} findings", list.len())));
+                        src.findings = list;
+                        src
+                    }
+                    // a payload that arrived but is not the answer: the process delivered, so a retry
+                    // would only pay for the same answer again
+                    Err(e) => degrade(src, e),
+                };
+            }
+            Err(e) => fault = e,
+        }
+        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
+            break;
+        }
+        // the wait comes before the event, because retries are counted from agent_retried entries: a
+        // cancellation while waiting must not record one that never relaunched
+        if !retry_pause(ctx) {
+            break;
+        }
+        ctx.emit(Event::new(K_RETRIED, &spec.name, fault.clone()));
+    }
+    ctx.stagger.release();
+    degrade(src, fault)
+}
+
+/// Waits out the retry delay, jittered up to twice its length so agents that failed together do not
+/// relaunch in lockstep into the same collision. Returns false when canceled.
+fn retry_pause(ctx: &Ctx<'_>) -> bool {
+    let d = ctx.cfg.retry_delay;
+    if d.is_zero() {
+        return true;
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.subsec_nanos()).unwrap_or(0);
+    let jitter = Duration::from_nanos((d.as_nanos() as u64).saturating_mul(nanos as u64 % 1000) / 1000);
+    ctx.cfg.cancel.sleep(d + jitter)
+}
+
+/// One launch. A retry writes its own tee file: appending would splice its first line onto the stalled
+/// attempt's partial one, and truncating would discard the stream most worth having.
+fn attempt(ctx: &Ctx<'_>, spec: &AgentSpec, prompt: &str, leader: bool, n: usize) -> Result<RunResult, String> {
+    let ext = if spec.runner.executor == "codex" { "log" } else { "jsonl" };
+    let retry = if n > 0 { ".retry" } else { "" };
+    let raw = ctx
+        .cfg
+        .archive
+        .writer(&format!("{}/{}{retry}.{ext}", task::AGENTS_DIR, spec.name))
+        .map_err(|e| format!("open raw output for {}: {e}", spec.name))?;
+    let req = Request {
+        prompt,
+        model: &spec.runner.model,
+        effort: &spec.runner.effort,
+        schema: Some(finding::schema(Stage::Find)),
+        raw: Some(Box::new(raw)),
+        cancel: &ctx.cfg.cancel,
+    };
+    ctx.cfg.runners.get(&spec.runner.executor).run(req, &|kind, text| ctx.forward(&spec.name, leader, kind, text))
+}
+
+/// Judges one attempt. `Ok` carries the payload the process delivered; `Err` is what a retry would
+/// survive — a stall, a rate limit, a dead process, a transport error, or a clean exit carrying nothing.
+/// Output present settles it before the exit code is consulted: a watchdog kill reaps by signal, so a
+/// complete attempt can exit non-zero.
+pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<String, String> {
+    let res = result?;
+    if let Some(out) = res.structured.filter(|s| !s.trim().is_empty()) {
+        return Ok(out);
+    }
+    Err(if res.idle_timed_out {
+        format!("agent {name} stalled")
+    } else if res.rate_limited {
+        format!("agent {name} rate limited: {}", res.rate_limit)
+    } else if res.exit_code != 0 {
+        format!("agent {name} exited {}", res.exit_code)
+    } else {
+        format!("agent {name} returned no structured output")
+    })
+}
+
+/// Turns one agent's structured output into findings, assigning both attribution fields here. `sources`
+/// is overwritten with the executing agent's name: a source is a process, and one agent naming itself
+/// twice is self-corroboration. `id` is rewritten for the same reason — four agents on one schema each
+/// emit "1", and dedupe derives the sources union from the ids it grouped.
+fn parse(spec: &AgentSpec, raw: &str, workdir: &std::path::Path) -> Result<Vec<Finding>, String> {
+    #[derive(serde::Deserialize)]
+    struct Out {
+        #[serde(default)]
+        findings: Vec<Finding>,
+    }
+    if !finding::answered(raw, Stage::Find) {
+        return Err(format!("agent {} returned no findings object", spec.name));
+    }
+    let out: Out = serde_json::from_str(raw).map_err(|e| format!("decode findings from {}: {e}", spec.name))?;
+    Ok(out
+        .findings
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut f)| {
+            f.id = format!("{}-{}", spec.name, i + 1);
+            f.sources = vec![spec.name.clone()];
+            // a lens the agent was never given is noise; none left falls back to its full set, which
+            // raised the finding by definition
+            f.lenses.retain(|l| spec.lenses.contains(l));
+            if f.lenses.is_empty() {
+                f.lenses = spec.lenses.clone();
+            }
+            // only the three kinds the schema names survive; the default says nothing
+            if f.kind != finding::KIND_QUESTION && f.kind != finding::KIND_PRE_EXISTING {
+                f.kind.clear();
+            }
+            (f.verdict, f.reason, f.fp, f.status, f.anchor) = Default::default();
+            f.also.clear();
+            // two agents must spell one file one way, or nothing downstream sees that they agree
+            f.file = normalize(&f.file, workdir);
+            (f.line, f.end_line, f.confidence) = (f.line.max(0), f.end_line.max(0), f.confidence.clamp(0, 100));
+            f
+        })
+        .collect())
+}
+
+/// One spelling per file: relative to the working directory, forward slashes, no leading `./`.
+fn normalize(file: &str, workdir: &std::path::Path) -> String {
+    let mut f = file.trim().replace('\\', "/");
+    if let Some(rest) = f.strip_prefix(&format!("{}/", workdir.display())) {
+        f = rest.to_string();
+    }
+    while let Some(rest) = f.strip_prefix("./") {
+        f = rest.to_string();
+    }
+    f
+}
+
+/// Assembles the passthrough report, which is what makes `--no-dedupe` work at this stage.
+pub(super) fn report(sources: &[Source]) -> Report {
+    let mut rep = Report { sources: SourceStatus { expected: sources.len(), ..Default::default() }, ..Default::default() };
+    for s in sources {
+        let mut stat = s.stat.clone();
+        stat.raised = s.findings.len();
+        stat.degraded = !s.ok();
+        rep.stats.tokens += stat.tokens;
+        if stat.degraded {
+            rep.sources.degraded.push(s.spec.name.clone());
+        } else {
+            rep.sources.reported += 1;
+            rep.findings.extend(s.findings.iter().cloned());
+        }
+        rep.sources.agents.push(stat);
+    }
+    rep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prompt::Runner;
+
+    fn spec() -> AgentSpec {
+        AgentSpec { name: "bugs+impl".into(), lenses: vec!["bugs".into(), "impl".into()], runner: Runner::default() }
+    }
+
+    #[test]
+    fn attribution_is_assigned_here_never_by_the_model() {
+        let raw = r#"{"findings":[
+            {"id":"1","file":"a.go","line":3,"severity":"major","confidence":80,"title":"t","body":"b",
+             "lenses":["bugs","made-up"],"sources":["a","b","c"],"verdict":"confirmed","kind":"question"},
+            {"file":"b.go","line":1,"severity":"minor","confidence":40,"title":"u","body":"c","lenses":[],"kind":"whatever"}]}"#;
+        let got = parse(&spec(), raw, std::path::Path::new("/w")).unwrap();
+        assert_eq!(got[0].id, "bugs+impl-1");
+        assert_eq!(got[0].sources, vec!["bugs+impl"]);
+        assert_eq!(got[0].lenses, vec!["bugs"]);
+        assert_eq!((got[0].verdict.as_str(), got[0].kind.as_str()), ("", "question"));
+        assert_eq!(got[1].lenses, vec!["bugs", "impl"]);
+        assert_eq!(got[1].kind, "");
+        assert!(parse(&spec(), r#"{"findings":[]}"#, std::path::Path::new("/w")).unwrap().is_empty(), "an empty list is an answer");
+        let odd = r#"{"findings":[{"file":"./src/a.go","line":-4,"confidence":140,"also":["x:1"]},{"file":"/w/src/a.go"},{"file":" src\\a.go "}]}"#;
+        let got = parse(&spec(), odd, std::path::Path::new("/w")).unwrap();
+        assert!(got.iter().all(|f| f.file == "src/a.go"), "one file, one spelling");
+        assert_eq!((got[0].line, got[0].confidence, got[0].also.len()), (0, 100, 0));
+        assert!(parse(&spec(), r#"{"result":"something else"}"#, std::path::Path::new("/w")).is_err(), "another shape is not");
+    }
+
+    #[test]
+    fn fault_judgement() {
+        let r = |f: fn(&mut RunResult)| {
+            let mut r = RunResult::default();
+            f(&mut r);
+            judge("a", Ok(r))
+        };
+        assert!(r(|r| r.structured = Some("{}".into())).is_ok());
+        // a stall or a kill that nonetheless carried the answer delivered
+        assert!(r(|r| (r.structured, r.idle_timed_out, r.exit_code) = (Some("{}".into()), true, -1)).is_ok());
+        assert!(r(|r| r.idle_timed_out = true).unwrap_err().contains("stalled"));
+        assert!(r(|r| (r.rate_limited, r.rate_limit) = (true, "rejected".into())).unwrap_err().contains("rate limited"));
+        assert!(r(|r| r.exit_code = 2).unwrap_err().contains("exited 2"));
+        assert!(r(|_| {}).unwrap_err().contains("no structured output"));
+        assert_eq!(judge("a", Err("transport".into())).unwrap_err(), "transport");
+    }
+}

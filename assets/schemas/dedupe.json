@@ -1,0 +1,49 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "revrs dedupe groups",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "groups"
+  ],
+  "properties": {
+    "groups": {
+      "type": "array",
+      "description": "one entry per distinct issue; every input id appears in exactly one group",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ids",
+          "bucket"
+        ],
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "ids of the input findings that describe the same issue, copied exactly; a finding nothing duplicates is a group of one id"
+          },
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "finding",
+              "open_question",
+              "pre_existing"
+            ],
+            "description": "finding is a defect in what is under review; open_question is something only the author can settle; pre_existing is a defect in code the change did not touch"
+          },
+          "title": {
+            "type": "string",
+            "description": "only for a group of two or more ids, and only when no single input title names the merged issue well; omit it and the clearest input's title, body and fix are kept as written"
+          },
+          "body": {
+            "type": "string",
+            "description": "only together with title, under the same condition"
+          }
+        }
+      }
+    }
+  }
+}

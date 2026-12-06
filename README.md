@@ -1,0 +1,163 @@
+# revrs
+
+Runs a structured multi-agent code review. It spawns and supervises `claude --print`, `codex exec`,
+`agy --print` and `opencode run` subprocesses and returns verified findings on stdout — built to be
+driven by a coding agent that then fixes what was found.
+
+Inspired by [umputun/revmux](https://github.com/umputun/revmux).
+
+## How it works
+
+```mermaid
+flowchart TD
+    S[Caller writes scope, goal and context into a round] --> F
+    subgraph revrs
+        F[find: roster of agents in parallel, each with its lenses] --> A[evidence check: each quoted line looked up in the file]
+        A --> Q{two agents reported in one file?}
+        Q -- yes --> G[dedupe: a model groups finding ids by root cause]
+        Q -- no --> P[findings pass through ungrouped]
+        G --> M[merge by id: text, location, severity and source boost computed]
+        M --> V
+        P --> V[verify: one agent per directory returns a verdict per finding]
+        V --> C[compare with the previous round: new, recurring, gone]
+        C --> R[report on stdout, full archive in the round]
+    end
+    R --> X{findings at or above the gate?}
+    X -- no --> D[done]
+    X -- yes --> FX[Caller fixes: failing test first, then the fix]
+    FX --> S
+```
+
+1. **find** — the profile's roster runs in parallel, each agent carrying one or more lenses. Every
+   finding quotes the code it is about, and that quote is looked up in the file without a model.
+2. **dedupe** — findings from different agents that share a root cause are grouped. The model
+   returns groups of ids; text, location, severity and the cross-source confidence boost are derived
+   from the grouped findings. The stage runs a model only when two agents reported in the same file.
+3. **verify** — one agent per directory checks each finding against the code and returns a verdict:
+   confirmed, refined, rejected, immaterial or pre-existing.
+
+A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
+Nothing an agent reported is dropped after find: what dedupe does not group is kept as it is, and
+what a verifier does not judge is reported `unverified`. Fixing is the caller's part: revrs reads and
+reports, and never changes the tree. Its agents are held to reading as far as each CLI allows: codex
+runs in a read-only sandbox, agy and opencode are denied their write tools, and claude gets no edit
+tools but keeps a shell, where only its instructions stop it from writing.
+
+[OPTIMIZATIONS.md](OPTIMIZATIONS.md) describes what is tuned for token cost and for finding and fixing
+defects. **Not yet run against live model CLIs**: the stream decoders are tested on recorded CLI
+output, and whole reviews on stand-in CLIs.
+
+## Build
+
+```
+cargo build --release        # target/release/revrs, one binary, ~3 MB
+cargo test
+```
+
+Unix only. No test spawns a real model.
+
+## Use
+
+revrs runs no git command and reads no diff. The caller writes what is under review into a round:
+
+```
+scope=$(revrs new --task pr-123 --round 01-initial | jq -r .scope)
+echo "Review the changes on this branch against main. Diff command: git diff main...HEAD" > "$scope"
+
+revrs --task pr-123 --round 01-initial --format compact --fail-on major > report.json 2> run.log
+```
+
+Exit code `0` — nothing at or above the gate, `1` — findings, `2` — tool error.
+
+After fixing, open the next round on the same task (`--round 02-after-fix`). Earlier rounds are handed to
+every agent as an inventory with an instruction to judge independently, and the new report marks each
+finding `new` or `recurring`.
+
+| flag | default | |
+|---|---|---|
+| `--profile` | `comprehensive` | the roster to run; `revrs config` lists them |
+| `--lenses` | | one agent carrying the named lenses, instead of the profile's roster |
+| `--format` | `json` | `json` full report; `compact` one line carrying what a fixer acts on; `markdown` for a person |
+| `--fail-on` | `minor` | lowest severity that makes the exit code `1` |
+| `--min-confidence` | `0` | drop findings below this confidence |
+| `--verify-floor` | `none` | findings below this severity skip verification and are reported `unverified` |
+| `--no-dedupe`, `--no-verify` | off | skip a stage |
+| `--progress` | `auto` | `full` or `brief` stderr log; `auto` is brief unless stderr is a terminal. `full` also asks agents to narrate |
+| `--idle-timeout`, `--hard-timeout` | `2m`, `20m` | per-attempt watchdogs |
+| `--max-parallel`, `--verify-groups` | `6`, `6` | how many agents run at once, and how many verifiers a round may start |
+| `--codex-sandbox` | `read-only` | the sandbox codex agents run under |
+| `--workdir`, `--tasks-dir`, `--config-dir` | | where agents run, where rounds live, where user config lives |
+
+| profile | roster |
+|---|---|
+| `comprehensive` | `bugs+intent`, `conventions+quality`, `docs+tests` on one model, plus an `adversarial`+`security` peer on another |
+| `comprehensive-plus` | the same with a second adversarial peer on a third model |
+| `focused` | one `bugs` agent plus the adversarial peer, for a small change |
+| `final` | `bugs+intent+fixes` plus the peer, reporting major and above — for a round of fixes |
+| `grill-me` | two lens pairs, each on two models, every agent adversarial |
+| `expert` | two models at the highest effort, each carrying every lens — also reads a plan or a design |
+| `claude-only`, `codex-only` | the comprehensive roster on a single CLI |
+
+Lenses: `bugs`, `intent`, `conventions`, `quality`, `docs`, `tests`, `comments`, `adversarial`,
+`security`, `fixes`.
+
+Subcommands print JSON and start no review: `config` (everything that resolved — knobs, profiles,
+lenses, tasks), `new`, `init`, `stats`, `cleanup`.
+
+Knobs layer as flag, then `./.revrs/config`, then `~/.config/revrs/config`.
+
+## Profiles, lenses and models
+
+Everything that shapes a review is a markdown file, resolved per file across `./.revrs/`,
+`~/.config/revrs/` and the built-in defaults. `revrs init` copies the resolved tree into `./.revrs/`.
+
+- **add** — drop `profiles/<name>.md` or `lenses/<name>.md` into either directory; no
+  registration step.
+- **replace** — a file with a built-in's name wins over it.
+- **remove** — a file with a built-in's name whose front matter says `disabled: true`.
+
+A profile names who runs what. One `model:` string selects binary, model and effort together —
+`<binary>[/<model>][:<effort>]` — for the whole profile, per agent, or per stage:
+
+```yaml
+---
+description: house review
+extends: comprehensive            # use that profile's text; omit to write your own body
+model: claude/opus:high
+agents:
+  - {name: bugs+intent, lenses: [bugs, intent]}
+  - {name: peer,      lenses: [adversarial, security], model: codex:high}
+  - {name: qwen,      lenses: [bugs], model: opencode/ollama/qwen3:8b}
+stages:
+  verify: claude/sonnet:low
+---
+```
+
+The binaries are `claude`, `codex`, `agy` and `opencode`; whatever a profile names must be installed
+and signed in. `opencode` fronts any provider it is configured for, which is how a model without a
+CLI of its own — Qwen, DeepSeek, a local Ollama model — joins a roster. The model names in the
+built-in profiles are defaults to edit, not requirements.
+
+`REVRS_CLAUDE_BIN`, `REVRS_CODEX_BIN`, `REVRS_AGY_BIN`, `REVRS_OPENCODE_BIN` replace the binary
+started for an executor.
+
+## What a finding carries
+
+`id`, `file`, `line`, `severity`, `confidence`, `title`, `body`, `fix`, `sources` (the agents that
+raised it), `lenses`, `verdict`, `reason`, and:
+
+- `evidence` — the source text the finder quoted.
+- `anchor` — what looking that quote up found: `ok`, `moved` (found in one other place; the line was
+  corrected), `ambiguous` (found in several places, none at the line), `unanchored` (the file does
+  not contain it), `missing` (no such file in the working tree).
+- `also` — other places the same defect was reported from.
+- `fp` — a fingerprint of file and evidence, stable across rounds and reworded titles.
+- `status` — `new` or `recurring` against the previous round; the report's `gone` list is what the
+  previous round reported and this one did not.
+
+Every round keeps a full archive beside its input: composed prompts, each agent's verbatim output,
+findings after every stage, an event log and a manifest with per-agent and per-stage token usage.
+
+[skill/SKILL.md](skill/SKILL.md) is a caller skill for coding agents.
+
+MIT.

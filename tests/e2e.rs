@@ -1,0 +1,243 @@
+//! Drives the built binary through whole reviews against stand-in model CLIs (tests/fake). No test
+//! spawns a real model.
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Bench {
+    root: PathBuf,
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("revrs-e2e-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("repo/src")).unwrap();
+        std::fs::create_dir_all(root.join("cfg")).unwrap();
+        std::fs::write(
+            root.join("repo/src/lock.go"),
+            "package lock\n\nmu.Lock()\nif err := load(); err != nil {\n\treturn err\n}\nmu.Unlock()\n",
+        )
+        .unwrap();
+        Bench { root }
+    }
+
+    fn cmd(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+        Command::new(env!("CARGO_BIN_EXE_revrs"))
+            .current_dir(self.root.join("repo"))
+            .args(["--config-dir", self.root.join("cfg").to_str().unwrap(), "--retry-delay", "0s"])
+            .args(args)
+            .env("REVRS_CLAUDE_BIN", fake.join("claude"))
+            .env("REVRS_CODEX_BIN", fake.join("codex"))
+            .env("FAKE_LOG", self.root.join("calls.jsonl"))
+            .envs(env.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    fn round(&self, run: &str) {
+        let out = self.cmd(&["new", "--task", "pr-1", "--round", run], &[]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let paths: Value = serde_json::from_slice(&out.stdout).unwrap();
+        std::fs::write(paths["scope"].as_str().unwrap(), "Review the working tree.\n").unwrap();
+    }
+
+    fn review(&self, run: &str, args: &[&str], env: &[(&str, &str)]) -> (i32, Value, String) {
+        self.round(run);
+        let mut all = vec!["--task", "pr-1", "--round", run, "--profile", "focused"];
+        all.extend(args);
+        let out = self.cmd(&all, env);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let report = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out.status.code().unwrap(), report, err)
+    }
+
+    fn artifact(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.root.join("repo/.revrs/tasks/pr-1").join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.root.join("calls.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn two_rounds_merge_verify_and_compare() {
+    let b = Bench::new("rounds");
+    let (code, rep, err) = b.review("01", &[], &[]);
+    assert_eq!(code, 1, "{err}");
+
+    // two processes raised one issue: one finding, attributed to both, boosted, at the quoted line
+    let f = &rep["findings"][0];
+    assert_eq!(rep["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(f["sources"], serde_json::json!(["bugs", "adversarial"]));
+    assert_eq!((f["severity"].as_str(), f["confidence"].as_i64(), f["line"].as_i64()), (Some("critical"), Some(80), Some(3)));
+    assert_eq!((f["verdict"].as_str(), f["anchor"].as_str()), (Some("confirmed"), Some("ok")));
+    assert!(f.get("status").is_none(), "a first round has nothing to compare against");
+    // the invented quote was caught mechanically, said so to the verifier, and is kept visibly rejected
+    assert_eq!(rep["rejected"][0]["anchor"], "unanchored");
+    assert_eq!(rep["open_questions"][0]["id"], "adversarial-3");
+    assert_eq!(rep["sources"]["agents"][1]["tokens"], 4321);
+    assert_eq!(rep["stats"]["stages"].as_array().unwrap().len(), 3);
+
+    // the archive is sufficient to audit the round without re-running anything
+    for rel in [
+        "01/manifest.json",
+        "01/report.md",
+        "01/findings.json",
+        "01/events.jsonl",
+        "01/stages/1-found.json",
+        "01/stages/2-deduped.json",
+        "01/stages/3-verified.json",
+        "01/agents/bugs.jsonl",
+        "01/agents/adversarial.log",
+        "01/prompts/agents/bugs.md",
+        "01/prompts/stages/dedupe.md",
+        "01/prompts/stages/verify-src.md",
+    ] {
+        assert!(!b.artifact(rel).is_empty(), "{rel}");
+    }
+    let codex_prompt = b.artifact("01/prompts/agents/adversarial.md");
+    assert!(codex_prompt.contains("Answer with one JSON object"), "the archived prompt is the one the process received");
+    assert!(!b.artifact("01/prompts/agents/bugs.md").contains("narrate"), "no narration is paid for with nobody watching");
+    assert!(!b.artifact("01/prompts/agents/bugs.md").contains("Prior rounds"), "a first round injects no history");
+    let verify_prompt = b.artifact("01/prompts/stages/verify-src.md");
+    assert!(verify_prompt.contains("\"anchor\":\"unanchored\"") && !verify_prompt.contains("\"sources\""));
+    assert!(b.artifact("01/events.jsonl").lines().all(|l| serde_json::from_str::<Value>(l).is_ok()));
+    assert!(err.lines().count() < 20, "brief progress stays small enough to tail:\n{err}");
+
+    // a round that has run is never reused
+    let again = b.cmd(&["--task", "pr-1", "--round", "01"], &[]);
+    assert_eq!(again.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already run"));
+
+    // round two: history is injected with its guard, and the report says what recurred
+    let (code, rep, err) = b.review("02", &["--format", "compact", "--fail-on", "major"], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(rep["gating"], 1);
+    assert_eq!(rep["findings"][0]["status"], "recurring");
+    assert_eq!(rep["counts"]["rejected"], 1);
+    assert!(rep["archive"].as_str().unwrap().ends_with("pr-1/02"));
+    let prompt = b.artifact("02/prompts/agents/bugs.md");
+    assert!(prompt.contains("Prior rounds for this task") && prompt.contains("Re-evaluate everything independently"));
+    assert!(
+        prompt.contains("1 findings (1 critical, 0 major, 0 minor)") && !prompt.contains("mutex stays locked"),
+        "counts, never findings text"
+    );
+
+    // the config catalog names the task and both finished rounds
+    let cat: Value = serde_json::from_slice(&b.cmd(&["config"], &[]).stdout).unwrap();
+    assert_eq!(cat["paths"]["tasks"][0]["rounds"], serde_json::json!(["01", "02"]));
+    assert_eq!(cat["profiles"].as_array().unwrap().len(), 8);
+    let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    assert_eq!(
+        stats["tasks"][0]["rounds"][0]["flow"],
+        serde_json::json!({"found": 4, "deduped": 2, "verified": 1, "rejected": 1, "immaterial": 0})
+    );
+}
+
+#[test]
+fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
+    let b = Bench::new("degraded");
+    let (code, rep, err) = b.review("01", &["--fail-on", "critical"], &[("FAKE_CODEX_FAIL", "1")]);
+    assert_eq!(code, 0, "one major finding is below a critical gate\n{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!(["adversarial"]));
+    assert_eq!((rep["sources"]["reported"].as_i64(), rep["sources"]["expected"].as_i64()), (Some(1), Some(2)));
+    assert_eq!(rep["findings"][0]["sources"], serde_json::json!(["bugs"]));
+    assert_eq!(rep["findings"][0]["confidence"], 70, "nothing corroborated it");
+    // one retry, then degraded
+    assert!(err.contains("retrying: agent adversarial rate limited") && err.contains("degraded: agent adversarial rate limited"), "{err}");
+    assert!(std::path::Path::new(&b.root.join("repo/.revrs/tasks/pr-1/01/agents/adversarial.retry.log")).exists());
+    // with one contributing source there is nothing to merge, so no merge process was started
+    assert_eq!(rep["stats"]["stages"][1]["note"], "mechanical: no file reported by more than one source");
+    let claude_calls = b.calls().iter().filter(|c| c["bin"] == "claude").count();
+    assert_eq!(claude_calls, 2, "one finder and one verifier");
+}
+
+#[test]
+fn a_failed_merge_falls_back_instead_of_discarding_the_finders() {
+    let b = Bench::new("fallback");
+    let (code, rep, err) = b.review("01", &[], &[("FAKE_DEDUPE", "garbage")]);
+    assert_eq!(code, 1, "{err}");
+    assert!(rep["warnings"][0].as_str().unwrap().contains("reported ungrouped"));
+    // both raisers of the real issue survive separately; the invented one is still rejected
+    assert_eq!(rep["findings"].as_array().unwrap().len(), 2);
+    assert_eq!(rep["rejected"].as_array().unwrap().len(), 1);
+
+    // an id the merge forgot is kept, never dropped
+    let (_, rep, err) = b.review("02", &[], &[("FAKE_DEDUPE", "forget")]);
+    assert!(err.contains("dedupe did not group, kept as-is"), "{err}");
+    let total = ["findings", "open_questions", "rejected"].iter().map(|k| rep[*k].as_array().unwrap().len()).sum::<usize>();
+    assert_eq!(total, 3, "four inputs, two of them one issue: {rep}");
+}
+
+#[test]
+fn skipping_dedupe_still_sorts_questions_out_of_the_findings() {
+    let b = Bench::new("nodedupe");
+    let (code, rep, err) = b.review("01", &["--no-dedupe"], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(rep["open_questions"][0]["id"], "adversarial-3", "a question is never verified as a defect");
+    assert_eq!(rep["findings"].as_array().unwrap().len(), 2, "both raisers of the real issue, ungrouped");
+    assert_eq!(rep["findings"][0]["confidence"], 70, "no merge, no boost");
+    assert_eq!(rep["stats"]["stages"].as_array().unwrap().len(), 2, "find and verify");
+    assert_eq!(b.calls().iter().filter(|c| c["bin"] == "claude").count(), 2, "a finder and a verifier, no dedupe process");
+}
+
+#[test]
+fn nothing_found_runs_nothing_more() {
+    let b = Bench::new("clean");
+    let (code, rep, err) = b.review("01", &["--lenses", "bugs, intent"], &[("FAKE_CLAUDE_EMPTY", "1")]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rep["sources"]["agents"][0]["name"], "lenses");
+    assert_eq!(rep["sources"]["agents"][0]["lenses"], serde_json::json!(["bugs", "intent"]));
+    assert_eq!(rep["stats"]["stages"][1]["note"], "skipped: no findings");
+    assert_eq!(b.calls().len(), 1, "an empty find stage pays for no merge and no verifier");
+}
+
+#[test]
+fn a_bad_invocation_is_a_tool_error_and_creates_nothing() {
+    let b = Bench::new("errors");
+    for args in [
+        vec!["--task", "nope", "--round", "01"],
+        vec!["--task", "../x", "--round", "01"],
+        vec!["--round", "01"],
+        vec!["--task", "pr-1", "--round", "01", "--profile", "missing"],
+        vec!["--task", "pr-1", "--round", "01", "--fail-on", "blocker"],
+    ] {
+        let out = b.cmd(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "nothing but a report goes to stdout");
+    }
+    assert!(!b.root.join("repo/.revrs").exists(), "a typo'd task is an error, never an empty task");
+    // an empty scope is refused before anything is claimed
+    let out = b.cmd(&["new", "--task", "pr-1", "--round", "01"], &[]);
+    assert!(out.status.success());
+    let out = b.cmd(&["--task", "pr-1", "--round", "01"], &[]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("scope.md is required"));
+    assert!(!b.root.join("repo/.revrs/tasks/pr-1/01/manifest.json").exists());
+}
+
+#[test]
+fn init_materializes_the_tree_once() {
+    let b = Bench::new("init");
+    let first: Value = serde_json::from_slice(&b.cmd(&["init"], &[]).stdout).unwrap();
+    let files = first["files"].as_array().unwrap();
+    assert_eq!(files.len(), 8 + 2 + 10);
+    assert!(files.iter().all(|f| f["created"] == true && f["layer"] == "embedded"));
+    let second: Value = serde_json::from_slice(&b.cmd(&["init"], &[]).stdout).unwrap();
+    assert!(second["files"].as_array().unwrap().iter().all(|f| f["created"] == false && f["layer"] == "project"));
+    // the materialized tree loads, and a local edit wins its file
+    let lens = b.root.join("repo/.revrs/lenses/bugs.md");
+    std::fs::write(&lens, "---\ndescription: local\n---\n## Lens: bugs\nlocal text\n").unwrap();
+    let cat: Value = serde_json::from_slice(&b.cmd(&["config"], &[]).stdout).unwrap();
+    let bugs = cat["lenses"].as_array().unwrap().iter().find(|l| l["name"] == "bugs").unwrap();
+    assert_eq!(bugs["description"], "local");
+}

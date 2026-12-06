@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude --print`: answers by the schema it was handed, in stream-json."""
+import json, os, re, sys
+
+args = sys.argv[1:]
+schema = args[args.index("--json-schema") + 1] if "--json-schema" in args else ""
+prompt = sys.stdin.read()
+log = os.environ.get("FAKE_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(json.dumps({"bin": "claude", "args": args, "prompt_chars": len(prompt), "narration": "narrate what you are doing" in prompt}) + "\n")
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+def rows():
+    out = []
+    for line in prompt.splitlines():
+        if line.startswith('{"id":'):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
+
+emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "reading the scope"}]}})
+emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/w/src/lock.go"}}]}})
+
+if '"groups"' in schema:
+    mode = os.environ.get("FAKE_DEDUPE", "")
+    if mode == "garbage":
+        answer = {"something": "else"}
+    else:
+        groups, seen = [], {}
+        for r in rows()[:-1] if mode == "forget" else rows():
+            key = (r.get("file"), r.get("line", 0) // 3)
+            bucket = {"question": "open_question", "pre_existing": "pre_existing"}.get(r.get("kind", ""), "finding")
+            if bucket == "finding" and key in seen:
+                seen[key]["ids"].append(r["id"])
+            else:
+                g = {"ids": [r["id"]], "bucket": bucket}
+                groups.append(g)
+                if bucket == "finding":
+                    seen[key] = g
+        answer = {"groups": groups}
+elif '"verdicts"' in schema:
+    answer = {"verdicts": [
+        {"id": r["id"], "verdict": "rejected", "reason": "the quoted code is not in the file"} if r.get("anchor") == "unanchored"
+        else {"id": r["id"], "verdict": "confirmed", "reason": "traced"} for r in rows()]}
+else:
+    answer = {"findings": [{
+        "file": "src/lock.go", "line": 99, "end_line": 0, "evidence": "mu.Lock()", "severity": "major", "confidence": 70,
+        "title": "lock is not released on the error path", "body": "an early return leaves mu held", "fix": "defer mu.Unlock()",
+        "lenses": ["bugs"]}]}
+    if os.environ.get("FAKE_CLAUDE_EMPTY"):
+        answer = {"findings": []}
+
+emit({"type": "result", "structured_output": answer, "usage": {"input_tokens": 1000, "output_tokens": len(json.dumps(answer)) // 4},
+      "modelUsage": {"claude-fake-1": {"outputTokens": 10}}})

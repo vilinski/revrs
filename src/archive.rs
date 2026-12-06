@@ -1,0 +1,345 @@
+//! One round's artifacts, written beside the caller's `input/`, plus what is read back out of finished
+//! rounds: the prior-round inventory, the corpus stats and the task removal.
+
+use crate::task;
+use serde::Serialize;
+use serde_json::Value;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::path::{Component, Path, PathBuf};
+
+/// A claimed round. The marker (`manifest.json`) is created empty and held under an exclusive lock for
+/// the whole run; it is filled in last, so an empty one is a claim whose run never came back.
+pub struct Archive {
+    dir: PathBuf,
+    _marker: File,
+}
+
+impl Archive {
+    pub fn new(tasks_dir: &Path, task: &str, run: &str) -> Result<Self, String> {
+        task::check_name("--task", task)?;
+        task::check_round_name("--round", run)?;
+        let root = std::path::absolute(tasks_dir).map_err(|e| format!("resolve tasks directory: {e}"))?;
+        let dir = root.join(task).join(run);
+        if !dir.exists() {
+            return Err(format!(
+                "round directory {} is not there: it holds this round's {}/, so create it with `revrs new`",
+                dir.display(),
+                task::INPUT_DIR
+            ));
+        }
+        task::check_real_dir(&dir)?;
+        task::check_contained(&root, &dir)?;
+        let input = dir.join(task::INPUT_DIR);
+        if !input.exists() {
+            return Err(format!("{} is not there, and it is what carries this round's review context", input.display()));
+        }
+        task::check_real_dir(&input)?;
+        let marker = Self::claim(&dir)?;
+        Ok(Self { dir, _marker: marker })
+    }
+
+    fn claim(dir: &Path) -> Result<File, String> {
+        let path = dir.join(task::MANIFEST_FILE);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => {
+                hold(&f, dir)?;
+                Ok(f)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let m = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if !m.file_type().is_file() {
+                    return Err(format!("{} is not a regular file", path.display()));
+                }
+                if m.len() > 0 {
+                    return Err(format!(
+                        "round {} has already run, {} is in place: open a new round instead",
+                        dir.display(),
+                        task::MANIFEST_FILE
+                    ));
+                }
+                let f = OpenOptions::new().write(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+                hold(&f, dir)?;
+                task::check_reclaim(dir)?;
+                Ok(f)
+            }
+            Err(e) => Err(format!("create {}: {e}", path.display())),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Opens one artifact for writing, creating its parent directories. `name` is relative and may
+    /// carry a separator, but may not leave the round.
+    pub fn writer(&self, name: &str) -> Result<File, String> {
+        let rel = Path::new(name);
+        if name.is_empty() || rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(format!("artifact {name:?} escapes the round directory"));
+        }
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        OpenOptions::new().write(true).create(true).truncate(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))
+    }
+
+    pub fn write(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        let mut f = self.writer(name)?;
+        f.write_all(data).and_then(|_| f.flush()).map_err(|e| format!("write {name}: {e}"))
+    }
+}
+
+/// Takes the exclusive lock the kernel drops when the holder dies, so a live run is distinguishable
+/// from a killed one.
+fn hold(f: &File, dir: &Path) -> Result<(), String> {
+    if try_lock(f) {
+        return Ok(());
+    }
+    Err(format!(
+        "round {} is being written by a run holding it: two runs sharing a round truncate each other's \
+         artifacts, so open a new round instead",
+        dir.display()
+    ))
+}
+
+fn try_lock(f: &File) -> bool {
+    // SAFETY: flock on a descriptor this process owns; no memory is involved.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+/// One prior round as the inventory and the round-to-round comparison read it.
+pub struct PriorRound {
+    pub name: String,
+    pub started: Option<chrono::DateTime<chrono::Utc>>,
+    pub mtime: std::time::SystemTime,
+    pub report: Option<Value>,
+}
+
+/// Every finished round of a task, oldest first.
+pub fn prior_rounds(task_dir: &Path) -> Result<Vec<PriorRound>, String> {
+    let mut out = Vec::new();
+    for name in task::rounds(task_dir)? {
+        let dir = task_dir.join(&name);
+        let mtime = fs::metadata(&dir).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        let report: Option<Value> = fs::read(dir.join(task::FINDINGS_FILE)).ok().and_then(|d| serde_json::from_slice(&d).ok());
+        let started = report
+            .as_ref()
+            .and_then(|r| r.pointer("/stats/started_at"))
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))
+            .filter(|t| t.timestamp() > 0);
+        out.push(PriorRound { name, started, mtime, report });
+    }
+    out.sort_by_key(|r| r.started.map(std::time::SystemTime::from).unwrap_or(r.mtime));
+    Ok(out)
+}
+
+/// The prior-round inventory injected into every prompt: the task directory plus one generated line per
+/// round. Counts only, never findings text, so nothing here anchors a reviewer on a prior conclusion.
+pub fn history(task_dir: &Path, rounds: &[PriorRound]) -> String {
+    if rounds.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<[String; 4]> = rounds
+        .iter()
+        .map(|r| {
+            let at = r.started.map(|t| t.format("%Y-%m-%dT%H:%MZ").to_string()).unwrap_or_else(|| "unknown".into());
+            let (counts, sources) = match &r.report {
+                None => ("counts unknown".to_string(), "sources unknown".to_string()),
+                Some(rep) => {
+                    let list = rep.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let n = |sev: &str| list.iter().filter(|f| f.get("severity").and_then(Value::as_str) == Some(sev)).count();
+                    let counts =
+                        format!("{} findings ({} critical, {} major, {} minor)", list.len(), n("critical"), n("major"), n("minor"));
+                    let num = |p: &str| rep.pointer(p).and_then(Value::as_i64).unwrap_or(0);
+                    let mut src = format!("sources {}/{}", num("/sources/reported"), num("/sources/expected"));
+                    let degraded: Vec<&str> = rep
+                        .pointer("/sources/degraded")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if !degraded.is_empty() {
+                        src += &format!(", {} degraded", degraded.join(", "));
+                    }
+                    (counts, src)
+                }
+            };
+            [r.name.clone(), at, counts, sources]
+        })
+        .collect();
+    let width = |i: usize| rows.iter().map(|r| r[i].len()).max().unwrap_or(0);
+    let (w0, w1, w2) = (width(0), width(1), width(2));
+    let mut out = vec![format!("Prior rounds for this task: {}/", task_dir.display())];
+    for r in &rows {
+        out.push(format!("  {:<w0$}  {:<w1$}  {:<w2$}  {}", r[0], r[1], r[2], r[3]));
+    }
+    out.join("\n")
+}
+
+#[derive(Serialize)]
+pub struct CleanupResult {
+    pub tasks_dir: PathBuf,
+    pub removed: Vec<Removal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_mb_after: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct Removal {
+    pub id: String,
+    pub rounds: usize,
+    pub size_mb: f64,
+}
+
+/// Removes one task and everything under it — the only thing in revrs that deletes. Refuses a task any
+/// round of which is claimed by a live run. That is a check and not a guarantee: the lock is released as
+/// the check moves on.
+pub fn cleanup(tasks_dir: &Path, id: &str) -> Result<CleanupResult, String> {
+    task::check_name("--task", id)?;
+    let root = std::path::absolute(tasks_dir).map_err(|e| format!("resolve tasks directory: {e}"))?;
+    let dir = root.join(id);
+    task::check_real_dir(&dir)?;
+    task::check_contained(&root, &dir)?;
+    let mut rounds = 0;
+    for entry in fs::read_dir(&dir).map_err(|e| format!("read {}: {e}", dir.display()))?.filter_map(Result::ok) {
+        let marker = entry.path().join(task::MANIFEST_FILE);
+        if !entry.path().is_dir() {
+            continue;
+        }
+        rounds += 1;
+        if let Ok(f) = OpenOptions::new().write(true).open(&marker) {
+            if !try_lock(&f) {
+                return Err(format!("task {id} has a live run in {}, not removed", entry.path().display()));
+            }
+        }
+    }
+    let size_mb = dir_size(&dir) as f64 / (1024.0 * 1024.0);
+    fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e} (part of the task may be left behind)", dir.display()))?;
+    Ok(CleanupResult {
+        removed: vec![Removal { id: id.to_string(), rounds, size_mb: (size_mb * 100.0).round() / 100.0 }],
+        total_mb_after: Some((dir_size(&root) as f64 / (1024.0 * 1024.0) * 100.0).round() / 100.0),
+        tasks_dir: root,
+    })
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    rd.filter_map(Result::ok)
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Arithmetic over the archive: per task and round, what each agent and stage spent and what survived
+/// each stage. Survivors come from the per-stage snapshots, never from the `--min-confidence`-filtered
+/// `findings.json`. A round whose artifacts will not decode is named in `skipped` rather than dropped
+/// without a word.
+pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
+    let root = std::path::absolute(tasks_dir).map_err(|e| format!("resolve tasks directory: {e}"))?;
+    let (mut tasks, mut skipped) = (Vec::new(), Vec::new());
+    let mut agents: serde_json::Map<String, Value> = Default::default();
+    let read = |p: PathBuf| -> Option<Value> { fs::read(p).ok().and_then(|d| serde_json::from_slice(&d).ok()) };
+    let count = |v: &Option<Value>, key: &str| -> Value {
+        v.as_ref().and_then(|v| v.get(key)).and_then(Value::as_array).map(|a| a.len().into()).unwrap_or(Value::Null)
+    };
+    for id in task::list(&root)? {
+        if only.is_some_and(|o| o != id) {
+            continue;
+        }
+        let dir = root.join(&id);
+        let mut rounds = Vec::new();
+        for name in task::rounds(&dir)? {
+            let rd = dir.join(&name);
+            let Some(manifest) = read(rd.join(task::MANIFEST_FILE)) else {
+                skipped.push(format!("{id}/{name}: manifest does not decode"));
+                continue;
+            };
+            let (found, synth, verified) =
+                (read(rd.join(task::FOUND_FILE)), read(rd.join(task::DEDUPED_FILE)), read(rd.join(task::VERIFIED_FILE)));
+            let retries = fs::read_to_string(rd.join(task::EVENTS_FILE))
+                .map(|s| s.lines().filter(|l| l.contains("\"kind\":\"agent_retried\"")).count())
+                .unwrap_or(0);
+            for a in manifest.get("agents").and_then(Value::as_array).into_iter().flatten() {
+                let name = a.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
+                let slot = agents.entry(name).or_insert_with(|| serde_json::json!({"rounds":0,"tokens":0,"raised":0,"degraded":0}));
+                for (key, add) in [
+                    ("rounds", 1),
+                    ("tokens", a.get("tokens").and_then(Value::as_i64).unwrap_or(0)),
+                    ("raised", a.get("raised").and_then(Value::as_i64).unwrap_or(0)),
+                    ("degraded", a.get("degraded").and_then(Value::as_bool).unwrap_or(false) as i64),
+                ] {
+                    slot[key] = (slot[key].as_i64().unwrap_or(0) + add).into();
+                }
+            }
+            // the number that says what a review cost for what it kept; null when nothing survived
+            let kept = verified
+                .as_ref()
+                .or(synth.as_ref())
+                .or(found.as_ref())
+                .and_then(|v| v.get("findings"))
+                .and_then(Value::as_array)
+                .map(Vec::len);
+            let per_kept = match (manifest.get("tokens").and_then(Value::as_u64), kept) {
+                (Some(t), Some(n)) if n > 0 => Value::from(t / n as u64),
+                _ => Value::Null,
+            };
+            rounds.push(serde_json::json!({
+                "round": name,
+                "profile": manifest.get("profile"),
+                "duration_ms": manifest.get("duration_ms"),
+                "tokens": manifest.get("tokens"),
+                "stages": manifest.get("stages"),
+                "degraded": manifest.get("degraded"),
+                "retries": retries,
+                "tokens_per_kept_finding": per_kept,
+                "flow": {
+                    "found": count(&found, "findings"),
+                    "deduped": count(&synth, "findings"),
+                    "verified": count(&verified, "findings"),
+                    "rejected": count(&verified, "rejected"),
+                    "immaterial": count(&verified, "immaterial"),
+                },
+            }));
+        }
+        tasks.push(serde_json::json!({"id": id, "rounds": rounds}));
+    }
+    Ok(serde_json::json!({"tasks_dir": root, "tasks": tasks, "agents": agents, "skipped": skipped}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_reclaim_and_refuse() {
+        let tmp = std::env::temp_dir().join(format!("revrs-arc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(Archive::new(&tmp, "t", "r").is_err(), "a round nobody created is an error, never a mkdir");
+        task::scaffold(&tmp, "t", "r").unwrap();
+        {
+            let a = Archive::new(&tmp, "t", "r").unwrap();
+            assert!(Archive::new(&tmp, "t", "r").is_err(), "a live claim is refused");
+            assert!(a.writer("../x").is_err());
+            assert!(a.writer("/abs").is_err());
+        }
+        // the claim was dropped with nothing written: an otherwise empty round is re-claimable
+        {
+            let a = Archive::new(&tmp, "t", "r").unwrap();
+            a.write("stages/1-found.json", b"{}").unwrap();
+        }
+        assert!(Archive::new(&tmp, "t", "r").is_err(), "leftovers under an empty marker refuse the round");
+        fs::write(tmp.join("t/r").join(task::MANIFEST_FILE), "{}").unwrap();
+        assert!(Archive::new(&tmp, "t", "r").err().unwrap().contains("already run"));
+        let res = cleanup(&tmp, "t").unwrap();
+        assert_eq!(res.removed[0].rounds, 1);
+        assert!(!tmp.join("t").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
