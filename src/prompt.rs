@@ -588,16 +588,17 @@ mod tests {
     #[test]
     fn embedded_tree_loads_and_resolves() {
         let set = Set::load(None, None).unwrap();
-        assert_eq!(set.profiles().count(), 8);
+        assert_eq!(set.profiles().count(), 6);
         assert_eq!(set.lenses().count(), 10);
         let p = set.profile("comprehensive").unwrap();
         let roster = set.roster(p, &[]).unwrap();
         assert_eq!(roster.len(), 4);
         assert_eq!(roster[3].runner.executor, "codex");
         assert!(set.profile("nope").is_err());
-        // codex-only is one line: the profile's model reaches both stages
-        let co = set.profile("codex-only").unwrap();
-        assert_eq!(set.resolve_stage(co, "dedupe").unwrap().1.executor, "codex");
+        // a profile on one CLI is --only: every agent and both stages move to the kept runner
+        let (cx, _) = p.only(&["codex".into()]).unwrap();
+        assert!(set.roster(&cx, &[]).unwrap().iter().all(|a| a.runner.to_string() == "codex/gpt-6.2-sol:high"));
+        assert_eq!(set.resolve_stage(&cx, "dedupe").unwrap().1.executor, "codex");
         let over = set.roster(p, &["bugs".into(), "tests".into()]).unwrap();
         assert_eq!((over.len(), over[0].name.as_str()), (1, "lenses"));
         assert!(set.roster(p, &["nope".into()]).is_err());
@@ -689,7 +690,7 @@ mod tests {
         assert!(Set::load(Some(&tmp), None).err().unwrap().contains("unknown lens \"docs\""), "a roster still naming it says so");
         std::fs::write(tmp.join("lenses/docs.md"), "## Lens: docs\nmine").unwrap();
         let set = Set::load(Some(&tmp), None).unwrap();
-        assert!(set.profile("expert").is_err() && set.profiles().count() == 7);
+        assert!(set.profile("expert").is_err() && set.profiles().count() == 5);
         std::fs::write(tmp.join("lenses/bad.md"), "---\nmodel: claude\n---\nx").unwrap();
         assert!(Set::load(Some(&tmp), None).is_err(), "a key from another file kind is rejected");
         let _ = std::fs::remove_dir_all(&tmp);

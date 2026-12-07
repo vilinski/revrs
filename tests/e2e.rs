@@ -136,7 +136,7 @@ fn two_rounds_merge_verify_and_compare() {
     // the config catalog names the task and both finished rounds
     let cat: Value = serde_json::from_slice(&b.cmd(&["config"], &[]).stdout).unwrap();
     assert_eq!(cat["paths"]["tasks"][0]["rounds"], serde_json::json!(["01", "02"]));
-    assert_eq!(cat["profiles"].as_array().unwrap().len(), 8);
+    assert_eq!(cat["profiles"].as_array().unwrap().len(), 6);
     let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
     assert_eq!(
         stats["tasks"][0]["rounds"][0]["flow"],
@@ -278,7 +278,7 @@ fn init_materializes_the_tree_once() {
     let b = Bench::new("init");
     let first: Value = serde_json::from_slice(&b.cmd(&["init"], &[]).stdout).unwrap();
     let files = first["files"].as_array().unwrap();
-    assert_eq!(files.len(), 8 + 2 + 10);
+    assert_eq!(files.len(), 6 + 2 + 10);
     assert!(files.iter().all(|f| f["created"] == true && f["layer"] == "embedded"));
     let second: Value = serde_json::from_slice(&b.cmd(&["init"], &[]).stdout).unwrap();
     assert!(second["files"].as_array().unwrap().iter().all(|f| f["created"] == false && f["layer"] == "project"));

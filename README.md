@@ -101,7 +101,8 @@ finding `new` or `recurring`.
 | `final` | `bugs+intent+fixes` plus the peer, reporting major and above — for a round of fixes |
 | `grill-me` | two lens pairs, each on two models, every agent adversarial |
 | `expert` | two models at the highest effort, each carrying every lens — also reads a plan or a design |
-| `claude-only`, `codex-only` | the comprehensive roster on a single CLI |
+
+To run any profile on a single CLI, add `--only claude` or `--only codex`: the profile keeps its shape and lenses.
 
 Lenses: `bugs`, `intent`, `conventions`, `quality`, `docs`, `tests`, `comments`, `adversarial`,
 `security`, `fixes`.
