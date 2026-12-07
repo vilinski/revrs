@@ -93,6 +93,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             // back for the remainder of the stagger delay would be waiting on a process that is gone
             ctx.stagger.leader_started();
         }
+        let limited = rate_limited(&result);
         if let Ok(r) = &result {
             src.stat.tokens += r.tokens;
             src.stat.usage.add(r.usage);
@@ -117,7 +118,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             }
             Err(e) => fault = e,
         }
-        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
+        if limited || cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
             break;
         }
         // the wait comes before the event, because retries are counted from agent_retried entries: a
@@ -153,19 +154,38 @@ fn attempt(ctx: &Ctx<'_>, spec: &AgentSpec, prompt: &str, leader: bool, n: usize
         .archive
         .writer(&format!("{}/{}{retry}.{ext}", task::AGENTS_DIR, spec.name))
         .map_err(|e| format!("open raw output for {}: {e}", spec.name))?;
+    // codex fails on stderr and leaves stdout empty, so without this its archive says nothing about why
+    let raw_err = if spec.runner.executor == "codex" {
+        let w = ctx
+            .cfg
+            .archive
+            .writer(&format!("{}/{}{retry}.stderr.{ext}", task::AGENTS_DIR, spec.name))
+            .map_err(|e| format!("open raw stderr for {}: {e}", spec.name))?;
+        Some(Box::new(w) as Box<dyn std::io::Write + Send>)
+    } else {
+        None
+    };
     let req = Request {
         prompt,
         model: &spec.runner.model,
         effort: &spec.runner.effort,
         schema: Some(finding::schema(Stage::Find)),
         raw: Some(Box::new(raw)),
+        raw_err,
         cancel: &ctx.cfg.cancel,
     };
     ctx.cfg.runners.get(&spec.runner.executor).run(req, &|kind, text| ctx.forward(&spec.name, leader, kind, text))
 }
 
-/// Judges one attempt. `Ok` carries the payload the process delivered; `Err` is what a retry would
-/// survive — a stall, a rate limit, a dead process, a transport error, or a clean exit carrying nothing.
+/// Whether an attempt was refused by a rate or usage limit. Such an attempt is not retried: the limit that
+/// refused it still holds seconds later, and a usage limit holds for days.
+pub(super) fn rate_limited(result: &Result<RunResult, String>) -> bool {
+    matches!(result, Ok(r) if r.rate_limited)
+}
+
+/// Judges one attempt. `Ok` carries the payload the process delivered; `Err` is why it delivered none —
+/// a stall, a rate limit, a dead process, a transport error, or a clean exit carrying nothing. Every one of
+/// those but a rate limit is worth a retry; see `rate_limited`.
 /// Output present settles it before the exit code is consulted: a watchdog kill reaps by signal, so a
 /// complete attempt can exit non-zero.
 pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<String, String> {
@@ -301,5 +321,9 @@ mod tests {
         assert!(r(|r| r.exit_code = 2).unwrap_err().contains("exited 2"));
         assert!(r(|_| {}).unwrap_err().contains("no structured output"));
         assert_eq!(judge("a", Err("transport".into())).unwrap_err(), "transport");
+        // only a limit stops the retry; every other fault above is worth a second attempt
+        assert!(rate_limited(&Ok(RunResult { rate_limited: true, ..Default::default() })));
+        assert!(!rate_limited(&Ok(RunResult { exit_code: 1, idle_timed_out: true, ..Default::default() })));
+        assert!(!rate_limited(&Err("transport".into())));
     }
 }

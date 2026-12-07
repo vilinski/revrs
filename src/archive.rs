@@ -42,7 +42,7 @@ impl Archive {
 
     fn claim(dir: &Path) -> Result<File, String> {
         let path = dir.join(task::MANIFEST_FILE);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match task::private_file().write(true).create_new(true).open(&path) {
             Ok(f) => {
                 hold(&f, dir)?;
                 Ok(f)
@@ -81,9 +81,9 @@ impl Archive {
         }
         let path = self.dir.join(rel);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            task::private_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        OpenOptions::new().write(true).create(true).truncate(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))
+        task::private_file().write(true).create(true).truncate(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))
     }
 
     pub fn write(&self, name: &str, data: &[u8]) -> Result<(), String> {

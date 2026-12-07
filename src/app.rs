@@ -21,7 +21,8 @@ use std::path::Path;
 /// How long the rest of the roster waits for the first agent to show life before starting anyway.
 const STAGGER_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Exit codes: 0 no findings at or above the gate, 1 findings, 2 tool error.
+/// Exit codes: 0 no findings at or above the gate, 1 findings, 2 tool error, 3 no findings at the gate but
+/// a source degraded, so the review is partial.
 pub fn main() -> i32 {
     let cli = Cli::parse();
     match dispatch(&cli) {

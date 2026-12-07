@@ -69,7 +69,15 @@ impl Runner for Codex {
         let errs = Mutex::new(Stderr::default());
         let live = Live::default();
         let finished = AtomicBool::new(false);
-        let spec = Spec { bin: "codex", argv: self.args(&req), env: vec![], stdin: prompt, cancel: req.cancel, tee: req.raw.take() };
+        let spec = Spec {
+            bin: "codex",
+            argv: self.args(&req),
+            env: vec![],
+            stdin: prompt,
+            cancel: req.cancel,
+            tee: req.raw.take(),
+            tee_err: req.raw_err.take(),
+        };
 
         let out = std::thread::scope(|s| {
             // the rollout is codex's liveness, so it reaches the watchdog: both pipes stay silent
@@ -128,21 +136,37 @@ fn classify(res: &mut RunResult, diag: &str, sink: Sink<'_>) -> Result<(), Strin
     while !res.raw.is_char_boundary(start) {
         start += 1;
     }
-    let text = format!("{}\n{diag}", &res.raw[start..]).to_lowercase();
+    let text = plain(&format!("{}\n{diag}", &res.raw[start..]));
     let hit = |patterns: &[&'static str]| patterns.iter().copied().find(|p| text.contains(p));
     if let Some(p) = hit(&RETRY_PATTERNS).filter(|_| !res.idle_timed_out) {
         return Err(format!("codex transient failure: {p}"));
     }
     if let Some(p) = hit(&LIMIT_PATTERNS) {
         res.rate_limited = true;
-        res.rate_limit = p.to_string();
-        sink(EvKind::RateLimit, p.to_string());
+        // the diagnostic, when it is the one that matched, says what the pattern cannot: when the limit resets
+        res.rate_limit = if plain(diag).contains(p) { strip_error_prefix(diag).to_string() } else { p.to_string() };
+        sink(EvKind::RateLimit, res.rate_limit.clone());
         return Ok(());
     }
     if !diag.is_empty() && !res.idle_timed_out {
         return Err(format!("codex failed: {diag}"));
     }
     Ok(())
+}
+
+/// Lowercases text for pattern matching and folds typographic apostrophes to ASCII: codex prints
+/// "You’ve hit your usage limit" with U+2019, which a pattern written with `'` never matches.
+fn plain(s: &str) -> String {
+    s.to_lowercase().replace(['’', '\u{2018}'], "'")
+}
+
+/// A diagnostic without its `ERROR:` label, which says nothing a reader of the reason needs.
+fn strip_error_prefix(diag: &str) -> &str {
+    let d = diag.trim();
+    match d.get(..6) {
+        Some(p) if p.eq_ignore_ascii_case("error:") => d[6..].trim_start(),
+        _ => d,
+    }
 }
 
 /// One run's stderr, filtered down to what is worth keeping. Per-run state, never a field on `Codex`,
@@ -360,6 +384,17 @@ mod tests {
         let mut limited = RunResult { exit_code: 1, ..Default::default() };
         classify(&mut limited, "ERROR: You've hit your usage limit", &sink).unwrap();
         assert!(limited.rate_limited);
+        // the line codex 0.174 printed in a live run: a typographic apostrophe, and the reset time
+        let live = "ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit \
+                    https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 8:48 AM.";
+        let mut curly = RunResult { exit_code: 1, ..Default::default() };
+        classify(&mut curly, live, &sink).unwrap();
+        assert!(curly.rate_limited, "a usage limit is not a hard failure");
+        assert!(curly.rate_limit.starts_with("You’ve hit") && curly.rate_limit.ends_with("8:48 AM."), "{}", curly.rate_limit);
+        // a limit found only in stdout keeps the pattern, there being no diagnostic to quote
+        let mut tail = RunResult { exit_code: 1, raw: "quota exceeded".into(), ..Default::default() };
+        classify(&mut tail, "", &sink).unwrap();
+        assert_eq!(tail.rate_limit, "quota exceeded");
         let mut hard = RunResult { exit_code: 1, ..Default::default() };
         assert!(classify(&mut hard, "error: bad flag", &sink).unwrap_err().contains("bad flag"));
         let mut stalled = RunResult { exit_code: -1, idle_timed_out: true, ..Default::default() };

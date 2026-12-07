@@ -53,6 +53,9 @@ pub struct Spec<'a> {
     pub stdin: String,
     pub cancel: &'a Cancel,
     pub tee: Option<Box<dyn Write + Send>>,
+    /// The verbatim stderr, line by line as it arrives. Separate from `tee`: stdout comes in chunks that
+    /// do not end on a line, so a stderr line written between two of them would split the answer.
+    pub tee_err: Option<Box<dyn Write + Send>>,
 }
 
 #[derive(Debug, Default)]
@@ -106,9 +109,10 @@ pub fn run(
     live.touch();
     let prompt = std::mem::take(&mut spec.stdin);
     let mut tee_err: Option<String> = None;
+    let mut err_tee = spec.tee_err.take();
     let mut raw: Vec<u8> = Vec::new();
 
-    let status = std::thread::scope(|s| {
+    let (status, err_tee_err) = std::thread::scope(|s| {
         // the prompt is written from its own thread: one longer than the pipe buffer would otherwise
         // block here while the child blocks writing output nobody is reading yet
         s.spawn(|| {
@@ -116,19 +120,31 @@ pub fn run(
                 let _ = w.write_all(prompt.as_bytes());
             }
         });
-        s.spawn(|| {
+        let err_reader = s.spawn(move || {
             let mut r = BufReader::new(stderr);
             let mut line = Vec::new();
+            let mut failed: Option<String> = None;
             loop {
                 line.clear();
                 match (&mut r).take(MAX_LINE_BYTES as u64).read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         live.touch();
+                        if let Some(w) = err_tee.as_mut() {
+                            if let Err(e) = w.write_all(&line) {
+                                failed.get_or_insert(format!("tee stderr: {e}"));
+                            }
+                        }
                         on_stderr(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']));
                     }
                 }
             }
+            if let Some(w) = err_tee.as_mut() {
+                if let Err(e) = w.flush() {
+                    failed.get_or_insert(format!("flush stderr: {e}"));
+                }
+            }
+            failed
         });
         s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
@@ -169,7 +185,9 @@ pub fn run(
         // killed even on a normal exit: that is what reaps the subagents and MCP servers a model CLI
         // leaves behind, and what closes a stderr pipe one of them still holds
         kill_group(pgid, &killed);
-        status
+        // the group is gone, so whatever still held the stderr pipe has let go of it
+        let err_tee_err = err_reader.join().unwrap_or_else(|_| Some("stderr reader panicked".into()));
+        (status, err_tee_err)
     });
 
     if let Some(w) = spec.tee.as_mut() {
@@ -185,7 +203,7 @@ pub fn run(
     match stop.load(Ordering::SeqCst) {
         STOP_CANCEL => Err(format!("{} run stopped: {}", spec.bin, spec.cancel.cause())),
         STOP_HARD => Err(format!("{} run stopped: hard timeout", spec.bin)),
-        _ => match tee_err {
+        _ => match tee_err.or(err_tee_err) {
             Some(e) => Err(e),
             None => Ok(out),
         },
@@ -264,7 +282,7 @@ mod tests {
     }
 
     fn sh<'a>(script: &str, stdin: &str, cancel: &'a Cancel) -> Spec<'a> {
-        Spec { bin: "sh", argv: vec!["-c".into(), script.into()], env: vec![], stdin: stdin.into(), cancel, tee: None }
+        Spec { bin: "sh", argv: vec!["-c".into(), script.into()], env: vec![], stdin: stdin.into(), cancel, tee: None, tee_err: None }
     }
 
     #[test]
@@ -294,6 +312,34 @@ mod tests {
         assert_eq!(out.len(), 200_000);
         assert_eq!(*errs.lock().unwrap(), vec!["oops"]);
         assert!(!res.idle_timed_out);
+    }
+
+    /// A shared buffer a test can read back after the run has taken ownership of the writer.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tees_stdout_and_stderr_to_separate_writers() {
+        let cancel = Cancel::new();
+        let (out, err) = (Shared::default(), Shared::default());
+        let mut spec = sh("printf 'answer'; echo 'ERROR: You’ve hit your usage limit' >&2; printf 'tail' >&2; exit 1", "", &cancel);
+        spec.tee = Some(Box::new(out.clone()));
+        spec.tee_err = Some(Box::new(err.clone()));
+        let res = run(&opts(0, 0), spec, &Live::default(), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(res.exit_code, 1);
+        assert_eq!(String::from_utf8(out.0.lock().unwrap().clone()).unwrap(), "answer");
+        // verbatim, the last line kept without the newline it never had
+        assert_eq!(String::from_utf8(err.0.lock().unwrap().clone()).unwrap(), "ERROR: You’ve hit your usage limit\ntail");
     }
 
     #[test]

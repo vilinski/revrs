@@ -287,10 +287,17 @@ impl Report {
         self.findings.iter().filter(|f| sev_weight(&f.severity) >= sev_weight(gate)).count()
     }
 
-    /// 1 when the report carries a finding at or above the gate, 0 otherwise. A tool error is 2 and is
-    /// the caller's decision, not this one's.
+    /// `1` when a finding reaches the gate, whatever else happened: it is real and wants fixing. Else `3`
+    /// when a source degraded, since silence from a reviewer that never reported is not a clean review.
+    /// Else `0`. A run where every source degraded never gets here; it fails with `2`.
     pub fn exit_code(&self, gate: &str) -> i32 {
-        (self.gating(gate) > 0) as i32
+        if self.gating(gate) > 0 {
+            1
+        } else if !self.sources.degraded.is_empty() {
+            3
+        } else {
+            0
+        }
     }
 
     /// Stamps a fingerprint on every finding, and — when a previous round exists — marks each finding
@@ -711,6 +718,10 @@ mod tests {
         rep.findings[1].body = "explained".into();
         rep.findings[0].body = "long minor body".into();
         assert_eq!((rep.exit_code(MINOR), rep.exit_code(MAJOR), rep.exit_code(CRITICAL)), (1, 1, 0));
+        // a degraded source turns a clean gate into 3 and leaves a reached gate at 1
+        let mut partial = rep.clone();
+        partial.sources.degraded = vec!["adversarial".into()];
+        assert_eq!((partial.exit_code(MAJOR), partial.exit_code(CRITICAL)), (1, 3));
         let c: Value = serde_json::from_str(&rep.compact(MAJOR, "/arc")).unwrap();
         assert_eq!(c["gating"], 1);
         assert_eq!(c["findings"][0]["id"], "j", "gating findings come first");

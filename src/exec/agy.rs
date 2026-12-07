@@ -56,7 +56,15 @@ impl Runner for Agy {
         }
         let mut state = Stream { structured: req.schema.is_some(), ..Default::default() };
         let mut lines = Lines::default();
-        let spec = Spec { bin: "agy", argv: Self::args(&req), env: vec![], stdin: message, cancel: req.cancel, tee: req.raw.take() };
+        let spec = Spec {
+            bin: "agy",
+            argv: Self::args(&req),
+            env: vec![],
+            stdin: message,
+            cancel: req.cancel,
+            tee: req.raw.take(),
+            tee_err: None,
+        };
         let out = {
             let mut handle = |line: &str| state.line(line, sink);
             let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|_| {});

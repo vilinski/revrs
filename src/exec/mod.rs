@@ -55,6 +55,9 @@ pub struct Request<'a> {
     /// Receives the process's verbatim stdout before anything parses it: a stream that fails to parse
     /// is exactly the one worth having on disk.
     pub raw: Option<Box<dyn Write + Send>>,
+    /// Receives the process's verbatim stderr, for a CLI that does its talking there: codex writes its
+    /// diagnostics, a usage limit among them, to stderr and nothing to stdout when it fails.
+    pub raw_err: Option<Box<dyn Write + Send>>,
     pub cancel: &'a Cancel,
 }
 

@@ -84,9 +84,11 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
             effort: &runner.effort,
             schema: Some(finding::schema(Stage::Dedupe)),
             raw: None,
+            raw_err: None,
             cancel: &cfg.cancel,
         };
         let result = cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(NAME, false, kind, t));
+        let limited = super::find::rate_limited(&result);
         // a failed attempt still spent what it spent
         if let Ok(r) = &result {
             stage_run.tokens += r.tokens;
@@ -105,7 +107,7 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
             }
             Err(e) => fault = e,
         }
-        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
+        if limited || cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
             break;
         }
         ctx.emit(Event::new(K_RETRIED, NAME, fault.clone()));

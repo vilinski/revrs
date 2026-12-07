@@ -148,18 +148,47 @@ fn two_rounds_merge_verify_and_compare() {
 fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
     let b = Bench::new("degraded");
     let (code, rep, err) = b.review("01", &["--fail-on", "critical"], &[("FAKE_CODEX_FAIL", "1")]);
-    assert_eq!(code, 0, "one major finding is below a critical gate\n{err}");
+    assert_eq!(code, 3, "one major finding is below a critical gate, and a partial review is not a clean one\n{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!(["adversarial"]));
     assert_eq!((rep["sources"]["reported"].as_i64(), rep["sources"]["expected"].as_i64()), (Some(1), Some(2)));
     assert_eq!(rep["findings"][0]["sources"], serde_json::json!(["bugs"]));
     assert_eq!(rep["findings"][0]["confidence"], 70, "nothing corroborated it");
-    // one retry, then degraded
-    assert!(err.contains("retrying: agent adversarial rate limited") && err.contains("degraded: agent adversarial rate limited"), "{err}");
-    assert!(std::path::Path::new(&b.root.join("repo/.revrs/tasks/pr-1/01/agents/adversarial.retry.log")).exists());
+    // a usage limit is not retried, and the reason keeps when it resets
+    assert!(!err.contains("retrying"), "{err}");
+    assert!(err.contains("degraded: agent adversarial rate limited: You’ve hit your usage limit") && err.contains("8:48 AM"), "{err}");
+    assert_eq!(b.calls().iter().filter(|c| c["bin"] == "codex").count(), 1);
+    let agents = b.root.join("repo/.revrs/tasks/pr-1/01/agents");
+    assert!(!agents.join("adversarial.retry.log").exists());
+    // codex said why on stderr only, and the archive has it
+    assert!(b.artifact("01/agents/adversarial.stderr.log").contains("usage limit"));
     // with one contributing source there is nothing to merge, so no merge process was started
     assert_eq!(rep["stats"]["stages"][1]["note"], "mechanical: no file reported by more than one source");
     let claude_calls = b.calls().iter().filter(|c| c["bin"] == "claude").count();
     assert_eq!(claude_calls, 2, "one finder and one verifier");
+}
+
+#[test]
+fn the_archive_is_private_to_its_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bench::new("private");
+    let (code, _, err) = b.review("01", &[], &[]);
+    assert_eq!(code, 1, "{err}");
+    let task = b.root.join("repo/.revrs/tasks/pr-1");
+    let mode = |rel: &str| std::fs::metadata(task.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}")).permissions().mode();
+    // group and other get nothing, whatever the umask granted the owner
+    for rel in [
+        "",
+        "task.md",
+        "01",
+        "01/input",
+        "01/agents",
+        "01/agents/bugs.jsonl",
+        "01/agents/adversarial.log",
+        "01/findings.json",
+        "01/manifest.json",
+    ] {
+        assert_eq!(mode(rel) & 0o077, 0, "{rel} is {:o}", mode(rel));
+    }
 }
 
 #[test]

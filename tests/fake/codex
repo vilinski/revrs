@@ -8,7 +8,9 @@ if log:
     with open(log, "a") as f:
         f.write(json.dumps({"bin": "codex", "args": sys.argv[1:], "prompt_chars": len(prompt), "schema_pretty": '\n  "type"' in prompt}) + "\n")
 if os.environ.get("FAKE_CODEX_FAIL"):
-    print("ERROR: You've hit your usage limit", file=sys.stderr)
+    # the line codex 0.174 prints, typographic apostrophe and reset time included
+    print("ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+          "https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 8:48 AM.", file=sys.stderr)
     sys.exit(1)
 print("OpenAI Codex v0.0.0\nmodel: gpt-fake\nsandbox: read-only\nsession id: 00000000-0000-0000-0000-000000000000", file=sys.stderr)
 answer = {"findings": [

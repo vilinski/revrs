@@ -37,6 +37,7 @@ flowchart TD
    confirmed, refined, rejected, immaterial or pre-existing.
 
 A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
+An agent refused by a rate or usage limit is not retried: it is marked degraded at once, with the reason the CLI gave.
 Nothing an agent reported is dropped after find: what dedupe does not group is kept as it is, and
 what a verifier does not judge is reported `unverified`. Fixing is the caller's part: revrs reads and
 reports, and never changes the tree. Its agents are held to reading as far as each CLI allows: codex
@@ -67,7 +68,8 @@ echo "Review the changes on this branch against main. Diff command: git diff mai
 revrs --task pr-123 --round 01-initial --format compact --fail-on major > report.json 2> run.log
 ```
 
-Exit code `0` — nothing at or above the gate, `1` — findings, `2` — tool error.
+Exit code `0` — nothing at or above the gate, `1` — findings, `2` — tool error, `3` — nothing at or
+above the gate, but an agent degraded, so the review is partial.
 
 After fixing, open the next round on the same task (`--round 02-after-fix`). Earlier rounds are handed to
 every agent as an inventory with an instruction to judge independently, and the new report marks each

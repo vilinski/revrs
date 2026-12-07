@@ -186,6 +186,7 @@ fn judge(
         effort: &runner.effort,
         schema: Some(finding::schema(Stage::Verify)),
         raw: None,
+        raw_err: None,
         cancel: &ctx.cfg.cancel,
     };
     let result = ctx.cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));

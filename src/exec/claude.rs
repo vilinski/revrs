@@ -54,7 +54,15 @@ impl Runner for Claude {
         }
         let mut res = RunResult::default();
         let mut lines = Lines::default();
-        let spec = Spec { bin: "claude", argv: Self::args(&req), env: vec![], stdin: prompt, cancel: req.cancel, tee: req.raw.take() };
+        let spec = Spec {
+            bin: "claude",
+            argv: Self::args(&req),
+            env: vec![],
+            stdin: prompt,
+            cancel: req.cancel,
+            tee: req.raw.take(),
+            tee_err: None,
+        };
         let out = {
             let mut handle = |line: &str| event(line, &mut res, sink);
             let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|_| {});
@@ -189,11 +197,11 @@ mod tests {
     #[test]
     fn argv_shape() {
         let cancel = crate::util::Cancel::new();
-        let req = Request { prompt: "", model: "opus", effort: "high", schema: Some("{}"), raw: None, cancel: &cancel };
+        let req = Request { prompt: "", model: "opus", effort: "high", schema: Some("{}"), raw: None, raw_err: None, cancel: &cancel };
         let argv = Claude::args(&req);
         assert!(argv.contains(&"--tools=Bash,Read,Grep,Glob,WebFetch,WebSearch".to_string()));
         assert_eq!(argv[argv.len() - 6..], ["--model", "opus", "--effort", "high", "--json-schema", "{}"]);
-        let bare = Request { prompt: "", model: "", effort: "", schema: None, raw: None, cancel: &cancel };
+        let bare = Request { prompt: "", model: "", effort: "", schema: None, raw: None, raw_err: None, cancel: &cancel };
         assert!(!Claude::args(&bare).iter().any(|a| a == "--model" || a == "--json-schema"));
     }
 }

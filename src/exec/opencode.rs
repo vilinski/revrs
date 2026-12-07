@@ -76,7 +76,15 @@ impl Runner for Opencode {
         }
         let mut state = Stream { shape: super::answer_key(req.schema), ..Default::default() };
         let mut lines = Lines::default();
-        let spec = Spec { bin: "opencode", argv: Self::args(&req), env: env(), stdin: prompt, cancel: req.cancel, tee: req.raw.take() };
+        let spec = Spec {
+            bin: "opencode",
+            argv: Self::args(&req),
+            env: env(),
+            stdin: prompt,
+            cancel: req.cancel,
+            tee: req.raw.take(),
+            tee_err: None,
+        };
         let out = {
             let mut handle = |line: &str| state.line(line, sink);
             let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|_| {});
@@ -351,7 +359,7 @@ mod tests {
     #[test]
     fn argv_and_env() {
         let cancel = crate::util::Cancel::new();
-        let req = Request { prompt: "", model: "openrouter/x", effort: "high", schema: None, raw: None, cancel: &cancel };
+        let req = Request { prompt: "", model: "openrouter/x", effort: "high", schema: None, raw: None, raw_err: None, cancel: &cancel };
         assert_eq!(Opencode::args(&req).last().unwrap(), "openrouter/x#high");
         let cfg: Value = serde_json::from_str(&config()).unwrap();
         assert_eq!(cfg["share"], "disabled");

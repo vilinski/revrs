@@ -42,7 +42,7 @@ fails. Pick the profile from `git diff --shortstat` and the paths touched, since
 the diff itself: `focused` for a small change (a file or two, tens of lines), `comprehensive` for a
 first pass over anything larger, `final` to confirm fixes (major and above only, with a lens that checks each fix against its defect). When the change sits
 in one area the default roster covers thinly, pass `--lenses` with the lenses from `revrs config` that
-match what was touched — one agent, no cross-source boost, a fraction of the cost. Exit `0` clean at the gate, `1` findings, `2` tool error — read
+match what was touched — one agent, no cross-source boost, a fraction of the cost. Exit `0` clean at the gate, `1` findings, `2` tool error, `3` nothing at the gate but a reviewer degraded (partial) — read
 the last log line.
 
 ## 3. Read the report
@@ -82,7 +82,7 @@ Open the next round on the same task with its own scope (the cumulative diff fro
 when looping, every exclusion repeated) and run it with `--profile final` unless the fixes spilled
 into code the review has not seen.
 
-Stop on the first of: exit `2` or a non-empty `degraded` (report the failure, not a verdict);
+Stop on the first of: exit `2` or `3`, or a non-empty `degraded` (report the failure, not a verdict);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
 landing — name it); five rounds. A round in which you fixed a
 gating finding is never the clean exit — the confirming round is.
