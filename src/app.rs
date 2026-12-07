@@ -21,7 +21,8 @@ use std::path::Path;
 /// How long the rest of the roster waits for the first agent to show life before starting anyway.
 const STAGGER_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Exit codes: 0 no findings at or above the gate, 1 findings, 2 tool error.
+/// Exit codes: 0 no findings at or above the gate, 1 findings, 2 tool error, 3 no findings at the gate but
+/// a source degraded, so the review is partial.
 pub fn main() -> i32 {
     let cli = Cli::parse();
     match dispatch(&cli) {
@@ -63,9 +64,16 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let tasks_dir = Path::new(knobs.get("tasks-dir"));
     let (task_name, round) = (cli.task.clone().ok_or("--task is required")?, cli.round.clone().unwrap_or_default());
     let rc = cli::resolve_context(cli, tasks_dir)?;
-    let profile = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
-    let lenses: Vec<String> = cli.lenses.iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    let roster = set.roster(profile, &lenses).map_err(|e| format!("resolve roster: {e}"))?;
+    let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
+    let (profile, stage_moves) = authored.only(&list(&cli.only))?;
+    let profile = &profile;
+    let roster = set.roster(profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
+    let moves = roster
+        .iter()
+        .filter(|a| !a.moved_from.is_empty())
+        .map(|a| format!("agent {}: {} skipped by --only, runs on {}", a.name, a.moved_from, a.runner))
+        .chain(stage_moves)
+        .collect();
     // resolved before this round is claimed, so the round being written is never in its own inventory
     let prior = archive::prior_rounds(&rc.task_dir).map_err(|e| format!("read prior rounds: {e}"))?;
     let arc = Archive::new(tasks_dir, &task_name, &round).map_err(|e| format!("open run archive: {e}"))?;
@@ -110,6 +118,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         set,
         profile,
         roster: roster.clone(),
+        notes: moves,
         compose: Compose { vars: rc.vars(), history: archive::history(&rc.task_dir, &prior) },
         task: task_name,
         round,
@@ -158,6 +167,11 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     };
     std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("report to stdout: {e}"))?;
     Ok(rep.exit_code(gate))
+}
+
+/// A comma-separated flag's values, trimmed, with the empty ones dropped.
+fn list(values: &[String]) -> Vec<String> {
+    values.iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
 }
 
 /// The round's record of itself: the resolved roster, what each agent and stage spent, and which file

@@ -5,7 +5,26 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+/// The mode of every directory revrs creates under the tasks root. A round holds the prompts it sent and
+/// each agent's verbatim stream, which can quote any file the agent read: they are the user's alone.
+const PRIVATE_DIR: u32 = 0o700;
+/// The mode of every file revrs writes under the tasks root, for the same reason.
+const PRIVATE_FILE: u32 = 0o600;
+
+/// Creates `path` and any missing parent with `PRIVATE_DIR`. A directory that already exists keeps its mode.
+pub fn private_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(PRIVATE_DIR).create(path)
+}
+
+/// Options for a file under the tasks root: written by this user, read by this user.
+pub fn private_file() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
+    o.mode(PRIVATE_FILE);
+    o
+}
 
 pub const INPUT_DIR: &str = "input";
 pub const SCOPE_FILE: &str = "scope.md";
@@ -190,7 +209,7 @@ pub fn scaffold(tasks_dir: &Path, task: &str, run: &str) -> Result<Paths, String
     check_name("--task", task)?;
     check_round_name("--round", run)?;
     let root = std::path::absolute(tasks_dir).map_err(|e| format!("resolve tasks directory: {e}"))?;
-    fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    private_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
 
     let dir = root.join(task);
     let round = dir.join(run);
@@ -219,7 +238,7 @@ pub fn scaffold(tasks_dir: &Path, task: &str, run: &str) -> Result<Paths, String
         }
         Ok(_) => {}
         Err(_) => {
-            let mut f = fs::OpenOptions::new()
+            let mut f = private_file()
                 .write(true)
                 .create_new(true)
                 .open(&p.task_file)
@@ -251,7 +270,7 @@ pub fn scaffold(tasks_dir: &Path, task: &str, run: &str) -> Result<Paths, String
 }
 
 fn mkdir(path: &Path) -> Result<bool, String> {
-    match fs::create_dir(path) {
+    match fs::DirBuilder::new().mode(PRIVATE_DIR).create(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(format!("create {}: {e}", path.display())),

@@ -42,7 +42,7 @@ impl Archive {
 
     fn claim(dir: &Path) -> Result<File, String> {
         let path = dir.join(task::MANIFEST_FILE);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match task::private_file().write(true).create_new(true).open(&path) {
             Ok(f) => {
                 hold(&f, dir)?;
                 Ok(f)
@@ -81,9 +81,9 @@ impl Archive {
         }
         let path = self.dir.join(rel);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            task::private_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        OpenOptions::new().write(true).create(true).truncate(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))
+        task::private_file().write(true).create(true).truncate(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))
     }
 
     pub fn write(&self, name: &str, data: &[u8]) -> Result<(), String> {
@@ -317,6 +317,19 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    /// The first success of `f` within two seconds. A sibling test that forks holds a copy of every
+    /// descriptor until its child execs, a dropped claim's included, so a released lock can outlive its
+    /// drop by a moment; a test that reclaims one waits that out rather than read it as a live run.
+    fn eventually<T>(f: impl Fn() -> Result<T, String>) -> T {
+        for _ in 0..200 {
+            if let Ok(v) = f() {
+                return v;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        f().unwrap()
+    }
+
     #[test]
     fn claim_reclaim_and_refuse() {
         let tmp = std::env::temp_dir().join(format!("revrs-arc-{}", std::process::id()));
@@ -331,13 +344,13 @@ mod tests {
         }
         // the claim was dropped with nothing written: an otherwise empty round is re-claimable
         {
-            let a = Archive::new(&tmp, "t", "r").unwrap();
+            let a = eventually(|| Archive::new(&tmp, "t", "r"));
             a.write("stages/1-found.json", b"{}").unwrap();
         }
         assert!(Archive::new(&tmp, "t", "r").is_err(), "leftovers under an empty marker refuse the round");
         fs::write(tmp.join("t/r").join(task::MANIFEST_FILE), "{}").unwrap();
         assert!(Archive::new(&tmp, "t", "r").err().unwrap().contains("already run"));
-        let res = cleanup(&tmp, "t").unwrap();
+        let res = eventually(|| cleanup(&tmp, "t"));
         assert_eq!(res.removed[0].rounds, 1);
         assert!(!tmp.join("t").exists());
         let _ = fs::remove_dir_all(&tmp);

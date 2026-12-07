@@ -197,7 +197,14 @@ pub struct SourceStat {
     #[serde(skip_serializing_if = "Usage::is_zero")]
     pub usage: Usage,
     pub raised: usize,
+    /// The runner the profile named, when `--only` moved this agent off it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub moved_from: String,
     pub degraded: bool,
+    /// Why a degraded agent reported nothing, as the run recorded it: a caller deciding whether to rerun
+    /// on another executor needs to tell a usage limit, with its reset time, from a crash.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -287,10 +294,17 @@ impl Report {
         self.findings.iter().filter(|f| sev_weight(&f.severity) >= sev_weight(gate)).count()
     }
 
-    /// 1 when the report carries a finding at or above the gate, 0 otherwise. A tool error is 2 and is
-    /// the caller's decision, not this one's.
+    /// `1` when a finding reaches the gate, whatever else happened: it is real and wants fixing. Else `3`
+    /// when a source degraded, since silence from a reviewer that never reported is not a clean review.
+    /// Else `0`. A run where every source degraded never gets here; it fails with `2`.
     pub fn exit_code(&self, gate: &str) -> i32 {
-        (self.gating(gate) > 0) as i32
+        if self.gating(gate) > 0 {
+            1
+        } else if !self.sources.degraded.is_empty() {
+            3
+        } else {
+            0
+        }
     }
 
     /// Stamps a fingerprint on every finding, and — when a previous round exists — marks each finding
@@ -481,6 +495,13 @@ impl Report {
             "gating": self.gating(gate),
             "sources": format!("{}/{}", self.sources.reported, self.sources.expected),
             "degraded": self.sources.degraded,
+            "degraded_detail": self
+                .sources
+                .agents
+                .iter()
+                .filter(|a| a.degraded)
+                .map(|a| (a.name.clone(), json!({"executor": a.executor, "reason": a.reason})))
+                .collect::<Map<String, Value>>(),
             "findings": findings,
             "open_questions": questions,
             "counts": {
@@ -711,6 +732,29 @@ mod tests {
         rep.findings[1].body = "explained".into();
         rep.findings[0].body = "long minor body".into();
         assert_eq!((rep.exit_code(MINOR), rep.exit_code(MAJOR), rep.exit_code(CRITICAL)), (1, 1, 0));
+        // a degraded source turns a clean gate into 3 and leaves a reached gate at 1
+        let mut partial = rep.clone();
+        partial.sources.degraded = vec!["adversarial".into()];
+        assert_eq!((partial.exit_code(MAJOR), partial.exit_code(CRITICAL)), (1, 3));
+        partial.sources.agents = vec![
+            SourceStat { name: "bugs".into(), executor: "claude".into(), ..Default::default() },
+            SourceStat {
+                name: "adversarial".into(),
+                executor: "codex".into(),
+                degraded: true,
+                reason: "rate limited: try again at 8:48".into(),
+                ..Default::default()
+            },
+        ];
+        let pc: Value = serde_json::from_str(&partial.compact(MAJOR, "/arc")).unwrap();
+        assert_eq!(
+            pc["degraded_detail"],
+            serde_json::json!({"adversarial": {"executor": "codex", "reason": "rate limited: try again at 8:48"}})
+        );
+        assert!(
+            serde_json::to_value(&partial.sources.agents[0]).unwrap().get("reason").is_none(),
+            "a source that reported carries no reason"
+        );
         let c: Value = serde_json::from_str(&rep.compact(MAJOR, "/arc")).unwrap();
         assert_eq!(c["gating"], 1);
         assert_eq!(c["findings"][0]["id"], "j", "gating findings come first");

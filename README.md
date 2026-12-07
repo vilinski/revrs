@@ -37,6 +37,9 @@ flowchart TD
    confirmed, refined, rejected, immaterial or pre-existing.
 
 A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
+An agent refused by a rate or usage limit is not retried: it is marked degraded at once, with the reason the CLI gave.
+Rerun with `--only` naming the executors still available: each agent and stage on another executor moves to
+one of the profile's runners on a kept executor, keeping its lenses, and the report marks it `moved_from`.
 Nothing an agent reported is dropped after find: what dedupe does not group is kept as it is, and
 what a verifier does not judge is reported `unverified`. Fixing is the caller's part: revrs reads and
 reports, and never changes the tree. Its agents are held to reading as far as each CLI allows: codex
@@ -90,7 +93,8 @@ echo "Review the changes on this branch against main. Diff command: git diff mai
 revrs --task pr-123 --round 01-initial --format compact --fail-on major > report.json 2> run.log
 ```
 
-Exit code `0` — nothing at or above the gate, `1` — findings, `2` — tool error.
+Exit code `0` — nothing at or above the gate, `1` — findings, `2` — tool error, `3` — nothing at or
+above the gate, but an agent degraded, so the review is partial.
 
 After fixing, open the next round on the same task (`--round 02-after-fix`). Earlier rounds are handed to
 every agent as an inventory with an instruction to judge independently, and the new report marks each
@@ -100,6 +104,7 @@ finding `new` or `recurring`.
 |---|---|---|
 | `--profile` | `comprehensive` | the roster to run; `revrs config` lists them |
 | `--lenses` | | one agent carrying the named lenses, instead of the profile's roster |
+| `--only` | | executors the run may start, e.g. `claude` or `claude,agy`; the rest move onto them, or the run fails with `2` when the profile has nothing on them |
 | `--format` | `json` | `json` full report; `compact` one line carrying what a fixer acts on; `markdown` for a person |
 | `--fail-on` | `minor` | lowest severity that makes the exit code `1` |
 | `--min-confidence` | `0` | drop findings below this confidence |
@@ -119,7 +124,8 @@ finding `new` or `recurring`.
 | `final` | `bugs+intent+fixes` plus the peer, reporting major and above — for a round of fixes |
 | `grill-me` | two lens pairs, each on two models, every agent adversarial |
 | `expert` | two models at the highest effort, each carrying every lens — also reads a plan or a design |
-| `claude-only`, `codex-only` | the comprehensive roster on a single CLI |
+
+To run any profile on a single CLI, add `--only claude` or `--only codex`: the profile keeps its shape and lenses.
 
 Lenses: `bugs`, `intent`, `conventions`, `quality`, `docs`, `tests`, `comments`, `adversarial`,
 `security`, `fixes`.
