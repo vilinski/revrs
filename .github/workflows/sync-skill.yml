@@ -1,0 +1,78 @@
+# Copies skill/SKILL.md into the marketplace vilinski/skills after a release.
+# It runs when the workflow Release succeeds for a tag, or by hand for a tag that is released.
+# When the copy in vilinski/skills differs, it opens a pull request there; release-please in that
+# repository then makes a new version of the plugin revrs.
+# It uses the secret HOMEBREW_TAP_TOKEN, the token of the Homebrew publish job: a fine-grained token
+# that also has write access to Contents and Pull requests of vilinski/skills.
+#
+# This is not a dist publish job: dist 0.34.0 writes custom jobs into release.yml as
+# "uses: $/.github/workflows/<job>.yml", which GitHub does not accept.
+name: sync-skill
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Released tag of revrs, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync-skill:
+    # a prerelease tag (v0.2.0-rc.1) is not synced: the plugin follows only releases
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.event == 'push'
+          && !contains(github.event.workflow_run.head_branch, '-'))
+    runs-on: ubuntu-26.04
+    env:
+      GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - name: Check the token
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The secret HOMEBREW_TAP_TOKEN is not set, so the skill cannot be copied to vilinski/skills."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          path: revrs
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: vilinski/skills
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: skills
+      - name: Open a pull request when the skill changed
+        run: |
+          cp revrs/skill/SKILL.md skills/plugins/revrs/skills/revrs/SKILL.md
+          cd skills
+          if git diff --quiet; then
+            echo "The skill in vilinski/skills is already the one of revrs $TAG."
+            exit 0
+          fi
+          branch="sync-revrs-$TAG"
+          title="fix(revrs): sync the skill with revrs $TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -q -am "$title"
+          git push -q --force origin "$branch"
+          # gh pr view would also find a closed or merged pull request of this branch;
+          # a separate assignment lets bash -e stop the job when gh pr list fails
+          # --head matches the branch name only, so a fork with the same branch name is filtered out
+          open=$(gh pr list --head "$branch" --state open --json isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)] | length')
+          if [ "$open" = 0 ]; then
+            gh pr create --base main --head "$branch" --title "$title" \
+              --body "Copies skill/SKILL.md of revrs $TAG into this plugin."
+          fi
