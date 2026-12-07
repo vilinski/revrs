@@ -6,6 +6,7 @@ rust-version = "1.85"
 description = "Multi-agent code review supervisor"
 license = "MIT"
 repository = "https://github.com/vilinski/revrs"
+homepage = "https://github.com/vilinski/revrs#readme"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -23,3 +24,7 @@ include_dir = "0.7"
 opt-level = "s"
 lto = true
 strip = true
+
+# The profile dist builds release artifacts with.
+[profile.dist]
+inherits = "release"

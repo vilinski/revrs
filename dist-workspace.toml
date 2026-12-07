@@ -1,0 +1,36 @@
+[workspace]
+members = ["cargo:."]
+
+# Release configuration for dist (https://github.com/axodotdev/cargo-dist).
+# `dist generate` writes .github/workflows/release.yml from this file; change this file, not the workflow.
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["shell", "homebrew"]
+tap = "vilinski/homebrew-tap"
+publish-jobs = ["homebrew"]
+# revrs is Unix only. Linux builds are static musl, so they run on any distribution and under WSL.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+# ~/.local/bin is on PATH on most distributions; the installer adds it when it is not.
+install-path = "~/.local/bin"
+install-updater = false
+github-attestations = true
+
+# dist 0.34 still writes actions/checkout@v6 and Ubuntu 22.04, the oldest supported image.
+# These keep the release jobs on the current major versions, as in ci.yml.
+[dist.github-action-commits]
+"actions/checkout" = "v7"
+"actions/upload-artifact" = "v7"
+"actions/download-artifact" = "v8"
+"actions/attest" = "v4"
+
+# The Linux builds are static musl, so the image of the runner does not reach the binary.
+[dist.github-custom-runners]
+global = "ubuntu-26.04"
+x86_64-unknown-linux-musl = "ubuntu-26.04"
+aarch64-unknown-linux-musl = "ubuntu-26.04-arm"
