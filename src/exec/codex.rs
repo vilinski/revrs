@@ -136,7 +136,8 @@ fn classify(res: &mut RunResult, diag: &str, sink: Sink<'_>) -> Result<(), Strin
     while !res.raw.is_char_boundary(start) {
         start += 1;
     }
-    let text = plain(&format!("{}\n{diag}", &res.raw[start..]));
+    let plain_diag = plain(diag);
+    let text = format!("{}\n{plain_diag}", plain(&res.raw[start..]));
     let hit = |patterns: &[&'static str]| patterns.iter().copied().find(|p| text.contains(p));
     if let Some(p) = hit(&RETRY_PATTERNS).filter(|_| !res.idle_timed_out) {
         return Err(format!("codex transient failure: {p}"));
@@ -144,7 +145,7 @@ fn classify(res: &mut RunResult, diag: &str, sink: Sink<'_>) -> Result<(), Strin
     if let Some(p) = hit(&LIMIT_PATTERNS) {
         res.rate_limited = true;
         // the diagnostic, when it is the one that matched, says what the pattern cannot: when the limit resets
-        res.rate_limit = if plain(diag).contains(p) { strip_error_prefix(diag).to_string() } else { p.to_string() };
+        res.rate_limit = if plain_diag.contains(p) { diag.to_string() } else { p.to_string() };
         sink(EvKind::RateLimit, res.rate_limit.clone());
         return Ok(());
     }
@@ -158,15 +159,6 @@ fn classify(res: &mut RunResult, diag: &str, sink: Sink<'_>) -> Result<(), Strin
 /// "You’ve hit your usage limit" with U+2019, which a pattern written with `'` never matches.
 fn plain(s: &str) -> String {
     s.to_lowercase().replace(['’', '\u{2018}'], "'")
-}
-
-/// A diagnostic without its `ERROR:` label, which says nothing a reader of the reason needs.
-fn strip_error_prefix(diag: &str) -> &str {
-    let d = diag.trim();
-    match d.get(..6) {
-        Some(p) if p.eq_ignore_ascii_case("error:") => d[6..].trim_start(),
-        _ => d,
-    }
 }
 
 /// One run's stderr, filtered down to what is worth keeping. Per-run state, never a field on `Codex`,
@@ -189,9 +181,11 @@ impl Stderr {
     /// diagnostic wins, since codex echoes the whole prompt to stderr ahead of anything it reports itself.
     fn line(&mut self, l: &str) -> Option<String> {
         self.count(l);
-        // gated on the prefix, which keeps a reasoning stream discussing a rate limit from reading as one
-        if l.trim().to_lowercase().starts_with("error:") {
-            self.diag = l.trim().to_string();
+        // gated on the prefix, which keeps a reasoning stream discussing a rate limit from reading as one;
+        // the label itself says nothing a reader of the reason needs
+        let t = l.trim();
+        if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("error:")) {
+            self.diag = t[6..].trim_start().to_string();
         }
         if self.session.is_none() {
             self.session = session_re().captures(l).map(|c| c[1].to_string());
@@ -388,7 +382,9 @@ mod tests {
         let live = "ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit \
                     https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 8:48 AM.";
         let mut curly = RunResult { exit_code: 1, ..Default::default() };
-        classify(&mut curly, live, &sink).unwrap();
+        let mut errs = Stderr::default();
+        errs.line(live);
+        classify(&mut curly, &errs.diag, &sink).unwrap();
         assert!(curly.rate_limited, "a usage limit is not a hard failure");
         assert!(curly.rate_limit.starts_with("You’ve hit") && curly.rate_limit.ends_with("8:48 AM."), "{}", curly.rate_limit);
         // a limit found only in stdout keeps the pattern, there being no diagnostic to quote

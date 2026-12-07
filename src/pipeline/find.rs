@@ -94,7 +94,6 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             // back for the remainder of the stagger delay would be waiting on a process that is gone
             ctx.stagger.leader_started();
         }
-        let limited = rate_limited(&result);
         if let Ok(r) = &result {
             src.stat.tokens += r.tokens;
             src.stat.usage.add(r.usage);
@@ -117,9 +116,14 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
                     Err(e) => degrade(src, e),
                 };
             }
-            Err(e) => fault = e,
+            Err(f) => {
+                fault = f.reason;
+                if !f.retry {
+                    break;
+                }
+            }
         }
-        if limited || cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
+        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
             break;
         }
         // the wait comes before the event, because retries are counted from agent_retried entries: a
@@ -149,53 +153,48 @@ fn retry_pause(ctx: &Ctx<'_>) -> bool {
 /// attempt's partial one, and truncating would discard the stream most worth having.
 fn attempt(ctx: &Ctx<'_>, spec: &AgentSpec, prompt: &str, leader: bool, n: usize) -> Result<RunResult, String> {
     let ext = if spec.runner.executor == "codex" { "log" } else { "jsonl" };
-    let retry = if n > 0 { ".retry" } else { "" };
-    let raw = ctx
-        .cfg
-        .archive
-        .writer(&format!("{}/{}{retry}.{ext}", task::AGENTS_DIR, spec.name))
-        .map_err(|e| format!("open raw output for {}: {e}", spec.name))?;
-    // codex fails on stderr and leaves stdout empty, so without this its archive says nothing about why
-    let raw_err = if spec.runner.executor == "codex" {
-        let w = ctx
-            .cfg
-            .archive
-            .writer(&format!("{}/{}{retry}.stderr.{ext}", task::AGENTS_DIR, spec.name))
-            .map_err(|e| format!("open raw stderr for {}: {e}", spec.name))?;
-        Some(Box::new(w) as Box<dyn std::io::Write + Send>)
-    } else {
-        None
-    };
+    let base = format!("{}/{}{}", task::AGENTS_DIR, spec.name, if n > 0 { ".retry" } else { "" });
+    let open = |path: String, what: &str| ctx.cfg.archive.writer(&path).map_err(|e| format!("open {what} for {}: {e}", spec.name));
+    let raw = open(format!("{base}.{ext}"), "raw output")?;
+    // a CLI that fails says why on stderr (codex leaves stdout empty), so the archive keeps it for every one
+    let raw_err = std::io::BufWriter::new(open(format!("{base}.stderr.log"), "raw stderr")?);
     let req = Request {
         prompt,
         model: &spec.runner.model,
         effort: &spec.runner.effort,
         schema: Some(finding::schema(Stage::Find)),
         raw: Some(Box::new(raw)),
-        raw_err,
+        raw_err: Some(Box::new(raw_err)),
         cancel: &ctx.cfg.cancel,
     };
     ctx.cfg.runners.get(&spec.runner.executor).run(req, &|kind, text| ctx.forward(&spec.name, leader, kind, text))
 }
 
-/// Whether an attempt was refused by a rate or usage limit. Such an attempt is not retried: the limit that
-/// refused it still holds seconds later, and a usage limit holds for days.
-pub(super) fn rate_limited(result: &Result<RunResult, String>) -> bool {
-    // in the order `judge` names the fault: a stall wins, so the retry follows the reason the log gives
-    matches!(result, Ok(r) if r.rate_limited && !r.idle_timed_out)
+/// Why an attempt delivered nothing, and whether a second attempt might deliver.
+pub(super) struct Fault {
+    pub reason: String,
+    pub retry: bool,
+}
+
+impl From<String> for Fault {
+    fn from(reason: String) -> Self {
+        Fault { reason, retry: true }
+    }
 }
 
 /// Judges one attempt. `Ok` carries the payload the process delivered; `Err` is why it delivered none —
 /// a stall, a rate limit, a dead process, a transport error, or a clean exit carrying nothing. Every one of
-/// those but a rate limit is worth a retry; see `rate_limited`.
+/// those but a rate limit is worth a retry: the limit that refused it still holds seconds later, and a
+/// usage limit holds for days. A stall is named first and retried, whatever limit text its output carried.
 /// Output present settles it before the exit code is consulted: a watchdog kill reaps by signal, so a
 /// complete attempt can exit non-zero.
-pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<String, String> {
+pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<String, Fault> {
     let res = result?;
     if let Some(out) = res.structured.filter(|s| !s.trim().is_empty()) {
         return Ok(out);
     }
-    Err(if res.idle_timed_out {
+    let retry = res.idle_timed_out || !res.rate_limited;
+    let reason = if res.idle_timed_out {
         format!("agent {name} stalled")
     } else if res.rate_limited {
         format!("agent {name} rate limited: {}", res.rate_limit)
@@ -203,7 +202,8 @@ pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<Str
         format!("agent {name} exited {}", res.exit_code)
     } else {
         format!("agent {name} returned no structured output")
-    })
+    };
+    Err(Fault { reason, retry })
 }
 
 /// Turns one agent's structured output into findings, assigning both attribution fields here. `sources`
@@ -314,8 +314,9 @@ mod tests {
         let r = |f: fn(&mut RunResult)| {
             let mut r = RunResult::default();
             f(&mut r);
-            judge("a", Ok(r))
+            judge("a", Ok(r)).map_err(|f| f.reason)
         };
+        let retry = |r: RunResult| judge("a", Ok(r)).err().unwrap().retry;
         assert!(r(|r| r.structured = Some("{}".into())).is_ok());
         // a stall or a kill that nonetheless carried the answer delivered
         assert!(r(|r| (r.structured, r.idle_timed_out, r.exit_code) = (Some("{}".into()), true, -1)).is_ok());
@@ -323,12 +324,13 @@ mod tests {
         assert!(r(|r| (r.rate_limited, r.rate_limit) = (true, "rejected".into())).unwrap_err().contains("rate limited"));
         assert!(r(|r| r.exit_code = 2).unwrap_err().contains("exited 2"));
         assert!(r(|_| {}).unwrap_err().contains("no structured output"));
-        assert_eq!(judge("a", Err("transport".into())).unwrap_err(), "transport");
+        let transport = judge("a", Err("transport".into())).err().unwrap();
+        assert_eq!((transport.reason.as_str(), transport.retry), ("transport", true));
         // only a limit stops the retry; every other fault above is worth a second attempt
-        assert!(rate_limited(&Ok(RunResult { rate_limited: true, ..Default::default() })));
-        assert!(!rate_limited(&Ok(RunResult { exit_code: 1, idle_timed_out: true, ..Default::default() })));
-        assert!(!rate_limited(&Err("transport".into())));
+        assert!(!retry(RunResult { rate_limited: true, ..Default::default() }));
+        assert!(retry(RunResult { exit_code: 1, idle_timed_out: true, ..Default::default() }));
+        assert!(retry(RunResult { exit_code: 2, ..Default::default() }));
         // a stall is reported as a stall and retried as one, whatever limit text its output happened to carry
-        assert!(!rate_limited(&Ok(RunResult { rate_limited: true, idle_timed_out: true, ..Default::default() })));
+        assert!(retry(RunResult { rate_limited: true, idle_timed_out: true, ..Default::default() }));
     }
 }

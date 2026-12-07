@@ -6,7 +6,7 @@
 //! stage's output to a few tokens per finding, makes the arithmetic exact, and means a finding's text
 //! cannot be reworded or lost on its way through.
 
-use super::find::Source;
+use super::find::{Fault, Source};
 use super::{Ctx, Event, K_DONE, K_FINDINGS, K_NOTE, K_RETRIED, K_STARTED, MAX_ATTEMPTS};
 use crate::exec::Request;
 use crate::finding::{self, Finding, KIND_PRE_EXISTING, KIND_QUESTION, Stage, StageRun, sev_weight};
@@ -88,13 +88,12 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
             cancel: &cfg.cancel,
         };
         let result = cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(NAME, false, kind, t));
-        let limited = super::find::rate_limited(&result);
         // a failed attempt still spent what it spent
         if let Ok(r) = &result {
             stage_run.tokens += r.tokens;
             stage_run.usage.add(r.usage);
         }
-        match super::find::judge(NAME, result).and_then(|raw| parse(&raw)) {
+        match super::find::judge(NAME, result).and_then(|raw| parse(&raw).map_err(Fault::from)) {
             Ok(groups) => {
                 let (mut out, notes) = apply(&groups, &inputs);
                 for note in notes {
@@ -105,9 +104,14 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
                 out.stage = stage_run;
                 return Ok(out);
             }
-            Err(e) => fault = e,
+            Err(f) => {
+                fault = f.reason;
+                if !f.retry {
+                    break;
+                }
+            }
         }
-        if limited || cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
+        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
             break;
         }
         ctx.emit(Event::new(K_RETRIED, NAME, fault.clone()));

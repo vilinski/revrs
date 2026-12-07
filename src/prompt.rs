@@ -182,34 +182,51 @@ pub struct Profile {
     extends: String,
     agents: Vec<AgentSpec>,
     stages: BTreeMap<String, Runner>,
+    /// The runner the profile named, when `--only` moved its own runner off it: the `--lenses` agent runs there.
+    moved_from: String,
 }
 
 impl Profile {
     /// This profile with every runner on an executor outside `only` moved to one on an executor inside
     /// it: the profile's own runner when that is kept, else the first agent or stage runner that is. The
     /// whole runner moves, since a model never crosses binaries. An agent keeps its name and lenses, so
-    /// what it looks for, and how rounds compare, stay the same. Errs when nothing here is kept.
-    pub fn only(&self, only: &[String]) -> Result<Profile, String> {
+    /// what it looks for, and how rounds compare, stay the same; it carries the runner it left in
+    /// `moved_from`. Also returns one line per stage that moved. Errs when nothing here is kept.
+    pub fn only(&self, only: &[String]) -> Result<(Profile, Vec<String>), String> {
         if only.is_empty() {
-            return Ok(self.clone());
+            return Ok((self.clone(), vec![]));
         }
         if let Some(e) = only.iter().find(|e| !EXECUTORS.contains(&e.as_str())) {
             return Err(format!("--only: unknown executor {e:?}, want one of {EXECUTORS:?}"));
         }
         let kept = |r: &Runner| only.contains(&r.executor);
         let mut p = self.clone();
-        let target = std::iter::once(&p.runner)
-            .chain(p.agents.iter().map(|a| &a.runner))
-            .chain(p.stages.values())
+        let target = p
+            .runners_mut()
             .find(|r| kept(r))
-            .cloned()
+            .map(|r| r.clone())
             .ok_or_else(|| format!("--only {}: profile {} runs nothing on it to move the rest to", only.join(","), self.name))?;
-        for r in std::iter::once(&mut p.runner).chain(p.stages.values_mut()).chain(p.agents.iter_mut().map(|a| &mut a.runner)) {
-            if !kept(r) {
-                *r = target.clone();
-            }
+        let stages = STAGES
+            .iter()
+            .map(|s| (s, self.stages.get(*s).unwrap_or(&self.runner)))
+            .filter(|(_, r)| !kept(r))
+            .map(|(s, r)| format!("stage {s}: {r} skipped by --only, runs on {target}"))
+            .collect();
+        if !kept(&p.runner) {
+            p.moved_from = p.runner.to_string();
         }
-        Ok(p)
+        for a in p.agents.iter_mut().filter(|a| !kept(&a.runner)) {
+            a.moved_from = a.runner.to_string();
+        }
+        for r in p.runners_mut().filter(|r| !kept(r)) {
+            *r = target.clone();
+        }
+        Ok((p, stages))
+    }
+
+    /// Every runner the profile names, in the order `only` picks a target from: its own, each agent's, each stage's.
+    fn runners_mut(&mut self) -> impl Iterator<Item = &mut Runner> {
+        std::iter::once(&mut self.runner).chain(self.agents.iter_mut().map(|a| &mut a.runner)).chain(self.stages.values_mut())
     }
 }
 
@@ -366,8 +383,12 @@ impl Set {
         if lens_override.is_empty() {
             return Ok(profile.agents.clone());
         }
-        let spec =
-            AgentSpec { name: "lenses".into(), lenses: lens_override.to_vec(), runner: profile.runner.clone(), ..Default::default() };
+        let spec = AgentSpec {
+            name: "lenses".into(),
+            lenses: lens_override.to_vec(),
+            runner: profile.runner.clone(),
+            moved_from: profile.moved_from.clone(),
+        };
         spec.validate(&self.lenses).map_err(|e| format!("lens override: {e}"))?;
         Ok(vec![spec])
     }
@@ -493,7 +514,16 @@ fn parse_profile(name: &str, meta: &str, body: String) -> Result<Option<Profile>
         // completed here, as an agent is, so moving the profile runner later cannot change a stage left in place
         stages.insert(stage, run.or(&base));
     }
-    Ok(Some(Profile { name: name.to_string(), description: fm.description, body, runner: base, extends: fm.extends, agents, stages }))
+    Ok(Some(Profile {
+        name: name.to_string(),
+        description: fm.description,
+        body,
+        runner: base,
+        extends: fm.extends,
+        agents,
+        stages,
+        moved_from: String::new(),
+    }))
 }
 
 fn embedded_files() -> Vec<(String, String)> {
@@ -572,7 +602,9 @@ mod tests {
         assert_eq!((over.len(), over[0].name.as_str()), (1, "lenses"));
         assert!(set.roster(p, &["nope".into()]).is_err());
         // --only moves whole runners onto a kept executor, agents and stages alike, and keeps every lens
-        let only = |name: &str, ex: &[&str]| set.profile(name).unwrap().only(&ex.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        let only = |name: &str, ex: &[&str]| {
+            set.profile(name).unwrap().only(&ex.iter().map(|e| e.to_string()).collect::<Vec<_>>()).map(|(p, _)| p)
+        };
         let fc = only("final", &["claude"]).unwrap();
         let fc_roster = set.roster(&fc, &[]).unwrap();
         assert_eq!(fc_roster[1].runner.to_string(), "claude/opus:high");
@@ -580,18 +612,21 @@ mod tests {
         let fx = only("final", &["codex"]).unwrap();
         assert!(set.roster(&fx, &[]).unwrap().iter().all(|a| a.runner.to_string() == "codex/gpt-6.2-sol:high"));
         assert_eq!(set.resolve_stage(&fx, "verify").unwrap().1.executor, "codex");
-        assert_eq!(set.roster(&fx, &["bugs".into()]).unwrap()[0].runner.executor, "codex");
+        let lens_agent = set.roster(&fx, &["bugs".into()]).unwrap().remove(0);
+        assert_eq!((lens_agent.runner.executor.as_str(), lens_agent.moved_from.as_str()), ("codex", "claude/opus:high"));
+        let (_, stage_notes) = set.profile("final").unwrap().only(&["codex".into()]).unwrap();
+        assert_eq!(stage_notes.len(), 2, "{stage_notes:?}");
         assert!(only("comprehensive", &["agy"]).is_err(), "nothing in it runs on agy");
         assert!(only("comprehensive", &["nope"]).is_err());
         assert_eq!(set.roster(&only("final", &["claude", "codex"]).unwrap(), &[]).unwrap()[1].runner.executor, "codex");
         // a stage written half-filled resolves against the authored profile runner, kept or moved
         let peer =
             "model: claude/opus:high\nagents:\n  - {name: peer, lenses: [bugs], model: codex/gpt-6.2-sol:low}\nstages: {verify: codex}";
-        let pp = parse_profile("p", peer, String::new()).unwrap().unwrap().only(&["codex".into()]).unwrap();
+        let pp = parse_profile("p", peer, String::new()).unwrap().unwrap().only(&["codex".into()]).unwrap().0;
         assert_eq!(set.resolve_stage(&pp, "verify").unwrap().1.to_string(), "codex:high", "a kept stage is left as authored");
         assert_eq!(set.resolve_stage(&pp, "dedupe").unwrap().1.to_string(), "codex/gpt-6.2-sol:low");
         let solo = "model: claude/opus:high\nagents:\n  - {name: a, lenses: [bugs]}\nstages: {verify: codex}";
-        let sp = parse_profile("s", solo, String::new()).unwrap().unwrap().only(&["codex".into()]).unwrap();
+        let sp = parse_profile("s", solo, String::new()).unwrap().unwrap().only(&["codex".into()]).unwrap().0;
         assert_eq!(set.roster(&sp, &[]).unwrap()[0].runner.to_string(), "codex:high", "a move target is the stage as it resolves");
         assert_eq!(set.origin("lenses/bugs.md").unwrap().layer, "embedded");
         // a roster-only profile composes the body of the one it extends, with its own roster

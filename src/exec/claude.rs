@@ -61,7 +61,7 @@ impl Runner for Claude {
             stdin: prompt,
             cancel: req.cancel,
             tee: req.raw.take(),
-            tee_err: None,
+            tee_err: req.raw_err.take(),
         };
         let out = {
             let mut handle = |line: &str| event(line, &mut res, sink);

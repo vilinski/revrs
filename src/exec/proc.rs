@@ -108,8 +108,8 @@ pub fn run(
     let started = Instant::now();
     live.touch();
     let prompt = std::mem::take(&mut spec.stdin);
-    let mut tee_err: Option<String> = None;
-    let mut err_tee = spec.tee_err.take();
+    let mut out_tee = Tee { w: spec.tee.take(), what: "raw output", err: None };
+    let mut err_tee = Tee { w: spec.tee_err.take(), what: "stderr", err: None };
     let mut raw: Vec<u8> = Vec::new();
 
     let (status, err_tee_err) = std::thread::scope(|s| {
@@ -123,28 +123,18 @@ pub fn run(
         let err_reader = s.spawn(move || {
             let mut r = BufReader::new(stderr);
             let mut line = Vec::new();
-            let mut failed: Option<String> = None;
             loop {
                 line.clear();
                 match (&mut r).take(MAX_LINE_BYTES as u64).read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         live.touch();
-                        if let Some(w) = err_tee.as_mut() {
-                            if let Err(e) = w.write_all(&line) {
-                                failed.get_or_insert(format!("tee stderr: {e}"));
-                            }
-                        }
+                        err_tee.write(&line);
                         on_stderr(String::from_utf8_lossy(&line).trim_end_matches(['\n', '\r']));
                     }
                 }
             }
-            if let Some(w) = err_tee.as_mut() {
-                if let Err(e) = w.flush() {
-                    failed.get_or_insert(format!("flush stderr: {e}"));
-                }
-            }
-            failed
+            err_tee.finish()
         });
         s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
@@ -169,11 +159,7 @@ pub fn run(
             match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if let Some(w) = spec.tee.as_mut() {
-                        if let Err(e) = w.write_all(&buf[..n]) {
-                            tee_err.get_or_insert(format!("tee raw output: {e}"));
-                        }
-                    }
+                    out_tee.write(&buf[..n]);
                     raw.extend_from_slice(&buf[..n]);
                     live.touch();
                     on_stdout(&buf[..n]);
@@ -190,11 +176,7 @@ pub fn run(
         (status, err_tee_err)
     });
 
-    if let Some(w) = spec.tee.as_mut() {
-        if let Err(e) = w.flush() {
-            tee_err.get_or_insert(format!("flush raw output: {e}"));
-        }
-    }
+    let tee_err = out_tee.finish();
     let out = Outcome {
         raw: String::from_utf8_lossy(&raw).into_owned(),
         exit_code: status.ok().and_then(|s| s.code()).unwrap_or(-1),
@@ -207,6 +189,33 @@ pub fn run(
             Some(e) => Err(e),
             None => Ok(out),
         },
+    }
+}
+
+/// A verbatim copy of one output stream. A failed write does not stop the run it copies; the first error
+/// is kept and fails the run once the process is done.
+struct Tee {
+    w: Option<Box<dyn Write + Send>>,
+    what: &'static str,
+    err: Option<String>,
+}
+
+impl Tee {
+    fn write(&mut self, bytes: &[u8]) {
+        if let (Some(w), None) = (self.w.as_mut(), &self.err) {
+            if let Err(e) = w.write_all(bytes) {
+                self.err = Some(format!("tee {}: {e}", self.what));
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<String> {
+        if let (Some(w), None) = (self.w.as_mut(), &self.err) {
+            if let Err(e) = w.flush() {
+                self.err = Some(format!("flush {}: {e}", self.what));
+            }
+        }
+        self.err
     }
 }
 
