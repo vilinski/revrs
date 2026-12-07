@@ -197,13 +197,13 @@ impl Profile {
             return Err(format!("--only: unknown executor {e:?}, want one of {EXECUTORS:?}"));
         }
         let kept = |r: &Runner| only.contains(&r.executor);
-        let target = std::iter::once(&self.runner)
-            .chain(self.agents.iter().map(|a| &a.runner))
-            .chain(self.stages.values())
+        let mut p = self.clone();
+        let target = std::iter::once(&p.runner)
+            .chain(p.agents.iter().map(|a| &a.runner))
+            .chain(p.stages.values())
             .find(|r| kept(r))
             .cloned()
             .ok_or_else(|| format!("--only {}: profile {} runs nothing on it to move the rest to", only.join(","), self.name))?;
-        let mut p = self.clone();
         for r in std::iter::once(&mut p.runner).chain(p.stages.values_mut()).chain(p.agents.iter_mut().map(|a| &mut a.runner)) {
             if !kept(r) {
                 *r = target.clone();
@@ -376,11 +376,7 @@ impl Set {
     /// has one, with anything that entry omits taken from the profile's `model:`.
     pub fn resolve_stage(&self, profile: &Profile, name: &str) -> Result<(StagePrompt, Runner), String> {
         let st = self.stage(name)?.clone();
-        let res = match profile.stages.get(name) {
-            Some(over) => over.clone().or(&profile.runner),
-            None => profile.runner.clone(),
-        };
-        Ok((st, res))
+        Ok((st, profile.stages.get(name).unwrap_or(&profile.runner).clone()))
     }
 
     /// One agent's prompt: the profile body, then every lens the entry carries, then substitution, then
@@ -494,7 +490,8 @@ fn parse_profile(name: &str, meta: &str, body: String) -> Result<Option<Profile>
         if run.executor.is_empty() {
             return Err(format!("profile {name}: stage {stage}: empty runner, want <binary>[/<model>][:<effort>]"));
         }
-        stages.insert(stage, run);
+        // completed here, as an agent is, so moving the profile runner later cannot change a stage left in place
+        stages.insert(stage, run.or(&base));
     }
     Ok(Some(Profile { name: name.to_string(), description: fm.description, body, runner: base, extends: fm.extends, agents, stages }))
 }
@@ -587,6 +584,15 @@ mod tests {
         assert!(only("comprehensive", &["agy"]).is_err(), "nothing in it runs on agy");
         assert!(only("comprehensive", &["nope"]).is_err());
         assert_eq!(set.roster(&only("final", &["claude", "codex"]).unwrap(), &[]).unwrap()[1].runner.executor, "codex");
+        // a stage written half-filled resolves against the authored profile runner, kept or moved
+        let peer =
+            "model: claude/opus:high\nagents:\n  - {name: peer, lenses: [bugs], model: codex/gpt-6.2-sol:low}\nstages: {verify: codex}";
+        let pp = parse_profile("p", peer, String::new()).unwrap().unwrap().only(&["codex".into()]).unwrap();
+        assert_eq!(set.resolve_stage(&pp, "verify").unwrap().1.to_string(), "codex:high", "a kept stage is left as authored");
+        assert_eq!(set.resolve_stage(&pp, "dedupe").unwrap().1.to_string(), "codex/gpt-6.2-sol:low");
+        let solo = "model: claude/opus:high\nagents:\n  - {name: a, lenses: [bugs]}\nstages: {verify: codex}";
+        let sp = parse_profile("s", solo, String::new()).unwrap().unwrap().only(&["codex".into()]).unwrap();
+        assert_eq!(set.roster(&sp, &[]).unwrap()[0].runner.to_string(), "codex:high", "a move target is the stage as it resolves");
         assert_eq!(set.origin("lenses/bugs.md").unwrap().layer, "embedded");
         // a roster-only profile composes the body of the one it extends, with its own roster
         let grill = set.profile("grill-me").unwrap();
