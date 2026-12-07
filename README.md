@@ -84,7 +84,7 @@ revrs is Unix only: it stops agents through Unix process groups (`setsid`, `kill
 The skill `revrs` tells a coding agent how to use revrs: write the round, run the review, read the report, fix and review again.
 It is the plugin `revrs` in the marketplace `vilinski`, in the repository [vilinski/skills](https://github.com/vilinski/skills).
 The skill runs the program `revrs`, so install the program first.
-It also needs `jq`, and the CLIs that the chosen profile starts: `claude`, and `codex` for a profile with a codex peer (`revrs config` shows the roster of each profile).
+It also needs `jq`, and each CLI that the chosen profile starts: `claude`, `codex`, `agy` or `opencode` (`revrs config` shows the roster of each profile).
 
 Claude Code:
 

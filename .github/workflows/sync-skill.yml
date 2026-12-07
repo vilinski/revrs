@@ -25,9 +25,12 @@ permissions:
 
 jobs:
   sync-skill:
+    # a prerelease tag (v0.2.0-rc.1) is not synced: the plugin follows only releases
     if: >-
       github.event_name == 'workflow_dispatch'
-      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+      || (github.event.workflow_run.conclusion == 'success'
+          && github.event.workflow_run.event == 'push'
+          && !contains(github.event.workflow_run.head_branch, '-'))
     runs-on: ubuntu-26.04
     env:
       GH_TOKEN: ${{ secrets.SKILLS_TOKEN }}
@@ -64,7 +67,8 @@ jobs:
           git switch -c "$branch"
           git commit -q -am "$title"
           git push -q --force origin "$branch"
-          if ! gh pr view "$branch" >/dev/null 2>&1; then
+          # gh pr view would also find a closed or merged pull request of this branch
+          if [ "$(gh pr list --head "$branch" --state open --json number --jq length)" = 0 ]; then
             gh pr create --base main --head "$branch" --title "$title" \
               --body "Copies skill/SKILL.md of revrs $TAG into this plugin."
           fi
