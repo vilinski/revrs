@@ -84,6 +84,7 @@ revrs is Unix only: it stops agents through Unix process groups (`setsid`, `kill
 The skill `revrs` tells a coding agent how to use revrs: write the round, run the review, read the report, fix and review again.
 It is the plugin `revrs` in the marketplace `vilinski`, in the repository [vilinski/skills](https://github.com/vilinski/skills).
 The skill runs the program `revrs`, so install the program first.
+It also needs `jq`, and the CLIs that the chosen profile starts: `claude`, and `codex` for a profile with a codex peer (`revrs config` shows the roster of each profile).
 
 Claude Code:
 
@@ -109,11 +110,13 @@ In Claude Code 2.1.275 or later, 1 step is sufficient:
 /plugin install revrs --marketplace vilinski/skills
 ```
 
-To get a new version, update the marketplace:
+To get a new version, update the marketplace, and in Claude Code also the plugin:
 
 ```
 claude plugin marketplace update \
   vilinski
+claude plugin update \
+  revrs@vilinski
 codex plugin marketplace upgrade
 ```
 
@@ -131,7 +134,7 @@ npx skills add \
 ```
 
 The source of the skill is [skill/SKILL.md](skill/SKILL.md) in this repository.
-The marketplace gets a copy of it with each release of revrs.
+After each release, [sync-skill](.github/workflows/sync-skill.yml) opens a pull request in vilinski/skills when the skill changed.
 
 ## Build
 
