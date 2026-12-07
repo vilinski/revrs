@@ -7,6 +7,10 @@ description: Run a multi-agent review of a branch, PR, plan or document with rev
 revrs is a black box: you write the review context to disk, it runs reviewers and returns findings.
 It runs no git command. You do.
 
+If `revrs --version` fails, revrs is not installed. Stop and tell the user to install it, on macOS or
+on Linux with Homebrew with `brew install vilinski/tap/revrs`, otherwise with the installer from
+https://github.com/vilinski/revrs#install.
+
 ## 1. Open a round
 
 ```bash

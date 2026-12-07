@@ -1,5 +1,9 @@
 # revrs
 
+[![CI](https://github.com/vilinski/revrs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vilinski/revrs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vilinski/revrs?sort=semver)](https://github.com/vilinski/revrs/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Runs a structured multi-agent code review. It spawns and supervises `claude --print`, `codex exec`,
 `agy --print` and `opencode run` subprocesses and returns verified findings on stdout — built to be
 driven by a coding agent that then fixes what was found.
@@ -52,6 +56,8 @@ The codex, agy and opencode stream decoders are tested on recorded CLI output, a
 
 ## Install
 
+### The program
+
 On macOS, or on Linux with Homebrew:
 
 ```
@@ -72,6 +78,60 @@ To update, run the same command again.
 Each [release](https://github.com/vilinski/revrs/releases) also has an archive for each platform, with a SHA-256 checksum.
 Builds exist for macOS (arm64, x86_64) and Linux (arm64, x86_64, static musl, so any distribution).
 revrs is Unix only: it stops agents through Unix process groups (`setsid`, `kill` on the group) and locks rounds with `flock`, so on Windows it runs under WSL.
+
+### The skill for Claude Code and Codex
+
+The skill `revrs` tells a coding agent how to use revrs: write the round, run the review, read the report, fix and review again.
+It is the plugin `revrs` in the marketplace `vilinski`, in the repository [vilinski/skills](https://github.com/vilinski/skills).
+The skill runs the program `revrs`, so install the program first.
+
+Claude Code:
+
+```
+claude plugin marketplace add \
+  vilinski/skills
+claude plugin install \
+  revrs@vilinski
+```
+
+Codex:
+
+```
+codex plugin marketplace add \
+  vilinski/skills
+codex plugin add \
+  revrs@vilinski
+```
+
+In Claude Code 2.1.275 or later, 1 step is sufficient:
+
+```
+/plugin install revrs --marketplace vilinski/skills
+```
+
+To get a new version, update the marketplace:
+
+```
+claude plugin marketplace update \
+  vilinski
+codex plugin marketplace upgrade
+```
+
+The [skills CLI](https://github.com/vercel-labs/skills) installs the skill for both agents with one command.
+Use one method on one computer: two methods give two copies of the skill.
+
+```
+npx skills add \
+  vilinski/skills \
+  --skill revrs \
+  --global \
+  --agent claude-code \
+  --agent codex \
+  --yes
+```
+
+The source of the skill is [skill/SKILL.md](skill/SKILL.md) in this repository.
+The marketplace gets a copy of it with each release of revrs.
 
 ## Build
 
@@ -187,6 +247,6 @@ raised it), `lenses`, `verdict`, `reason`, and:
 Every round keeps a full archive beside its input: composed prompts, each agent's verbatim output,
 findings after every stage, an event log and a manifest with per-agent and per-stage token usage.
 
-[skill/SKILL.md](skill/SKILL.md) is a caller skill for coding agents.
+[skill/SKILL.md](skill/SKILL.md) is the caller skill for coding agents; [Install](#the-skill-for-claude-code-and-codex) tells how to get it.
 
 MIT.
