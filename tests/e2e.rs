@@ -185,6 +185,30 @@ fn only_moves_a_peer_onto_a_kept_executor_and_keeps_its_lens() {
 }
 
 #[test]
+fn a_claude_limit_degrades_its_agents_and_only_codex_reviews_without_claude() {
+    let b = Bench::new("claude-limit");
+    let limited = [("FAKE_CLAUDE_LIMIT", "1")];
+    let (code, rep, err) = b.review("01", &[], &limited);
+    assert_eq!(code, 1, "the codex peer still reports a finding at the gate\n{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!(["bugs"]), "{err}");
+    // the reason names the window and when it resets, so the caller knows how long to keep --only
+    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap().clone();
+    assert!(bugs["reason"].as_str().unwrap().contains("five_hour limit reached, resets 20"), "{bugs}");
+    assert!(!err.contains("retrying"), "a usage limit is not retried\n{err}");
+    let agents = b.root.join("repo/.revrs/tasks/pr-1/01/agents");
+    assert!(!agents.join("bugs.retry.jsonl").exists());
+
+    let before = b.calls().iter().filter(|c| c["bin"] == "claude").count();
+    let (code, rep, err) = b.review("02", &["--only", "codex"], &limited);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(b.calls().iter().filter(|c| c["bin"] == "claude").count(), before, "claude is never started\n{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
+    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap().clone();
+    assert_eq!((bugs["executor"].as_str(), bugs["moved_from"].as_str()), (Some("codex"), Some("claude/opus:high")), "{bugs}");
+    assert!(err.contains("stage verify: claude/opus:high skipped by --only, runs on codex/"), "{err}");
+}
+
+#[test]
 fn the_archive_is_private_to_its_user() {
     use std::os::unix::fs::PermissionsExt;
     let b = Bench::new("private");

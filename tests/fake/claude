@@ -23,6 +23,12 @@ def rows():
                 pass
     return out
 
+if os.environ.get("FAKE_CLAUDE_LIMIT"):
+    # what claude 2.x printed when the 5-hour window ran out, recorded from a real run
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../fixtures/claude-limit.jsonl")) as f:
+        sys.stdout.write(f.read())
+    sys.exit(1)
+
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "reading the scope"}]}})
 emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/w/src/lock.go"}}]}})
 

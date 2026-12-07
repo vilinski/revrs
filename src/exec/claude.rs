@@ -106,12 +106,13 @@ fn event(line: &str, res: &mut RunResult, sink: Sink<'_>) {
             }
         }
         "rate_limit_event" => {
-            let Some(status) = ev.pointer("/rate_limit_info/status").and_then(Value::as_str) else { return };
-            res.rate_limit = status.to_string();
+            let Some(info) = ev.get("rate_limit_info") else { return };
+            let Some(status) = info.get("status").and_then(Value::as_str) else { return };
             // allowed_warning rides along on a successful response; only rejected is a refusal
             res.rate_limited = status == "rejected";
+            res.rate_limit = if res.rate_limited { refusal(info) } else { status.to_string() };
             if res.rate_limited {
-                sink(EvKind::RateLimit, status.to_string());
+                sink(EvKind::RateLimit, res.rate_limit.clone());
             }
         }
         "result" => {
@@ -158,6 +159,16 @@ fn event(line: &str, res: &mut RunResult, sink: Sink<'_>) {
     }
 }
 
+/// A refusal names the window that ran out and when it resets, in local time: the caller keeps
+/// `--only` until then, and the status word alone says neither.
+fn refusal(info: &Value) -> String {
+    let window = info.get("rateLimitType").and_then(Value::as_str).unwrap_or("usage");
+    match info.get("resetsAt").and_then(Value::as_i64).and_then(|s| chrono::DateTime::from_timestamp(s, 0)) {
+        Some(at) => format!("{window} limit reached, resets {}", at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %:z")),
+        None => format!("{window} limit reached"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +203,19 @@ mod tests {
         event(r#"{"type":"result","structured_output":null}"#, &mut res, &sink);
         assert!(res.structured.is_none());
         event("not json", &mut res, &sink);
+    }
+
+    #[test]
+    fn a_recorded_refusal_names_the_window_and_its_reset() {
+        let sink = |_: EvKind, _: String| {};
+        let mut res = RunResult::default();
+        for line in include_str!("../../tests/fixtures/claude-limit.jsonl").lines() {
+            event(line, &mut res, &sink);
+        }
+        assert!(res.rate_limited);
+        let at = chrono::DateTime::from_timestamp(1795640400, 0).unwrap().with_timezone(&chrono::Local);
+        assert_eq!(res.rate_limit, format!("five_hour limit reached, resets {}", at.format("%Y-%m-%d %H:%M %:z")));
+        assert!(res.structured.is_none());
     }
 
     #[test]
