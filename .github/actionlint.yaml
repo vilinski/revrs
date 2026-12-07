@@ -1,0 +1,6 @@
+# actionlint 1.7.12 (March 2026) predates the general availability of these GitHub-hosted images,
+# so it does not know their labels yet.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm
