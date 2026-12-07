@@ -69,7 +69,9 @@ jobs:
           git push -q --force origin "$branch"
           # gh pr view would also find a closed or merged pull request of this branch;
           # a separate assignment lets bash -e stop the job when gh pr list fails
-          open=$(gh pr list --head "$branch" --state open --json number --jq length)
+          # --head matches the branch name only, so a fork with the same branch name is filtered out
+          open=$(gh pr list --head "$branch" --state open --json isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)] | length')
           if [ "$open" = 0 ]; then
             gh pr create --base main --head "$branch" --title "$title" \
               --body "Copies skill/SKILL.md of revrs $TAG into this plugin."
