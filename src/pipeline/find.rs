@@ -180,7 +180,8 @@ fn attempt(ctx: &Ctx<'_>, spec: &AgentSpec, prompt: &str, leader: bool, n: usize
 /// Whether an attempt was refused by a rate or usage limit. Such an attempt is not retried: the limit that
 /// refused it still holds seconds later, and a usage limit holds for days.
 pub(super) fn rate_limited(result: &Result<RunResult, String>) -> bool {
-    matches!(result, Ok(r) if r.rate_limited)
+    // in the order `judge` names the fault: a stall wins, so the retry follows the reason the log gives
+    matches!(result, Ok(r) if r.rate_limited && !r.idle_timed_out)
 }
 
 /// Judges one attempt. `Ok` carries the payload the process delivered; `Err` is why it delivered none —
@@ -325,5 +326,7 @@ mod tests {
         assert!(rate_limited(&Ok(RunResult { rate_limited: true, ..Default::default() })));
         assert!(!rate_limited(&Ok(RunResult { exit_code: 1, idle_timed_out: true, ..Default::default() })));
         assert!(!rate_limited(&Err("transport".into())));
+        // a stall is reported as a stall and retried as one, whatever limit text its output happened to carry
+        assert!(!rate_limited(&Ok(RunResult { rate_limited: true, idle_timed_out: true, ..Default::default() })));
     }
 }
