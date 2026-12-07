@@ -58,14 +58,18 @@ into it, and run it.
 
 - **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), inside the loop of section 5,
   or you were told to go on without asking: rerun at once. Say in one line of the report which executor
-  was out, until when (the reason quotes the reset time), and that the rerun had no second vendor.
+  was out, until when (the reason quotes the reset time when the CLI gave one), and that the rerun had
+  no second vendor.
 - **Otherwise a person is there:** ask before you rerun. The choices are `--profile claude-only` now,
   the partial review as it is, or a wait until the reset time.
 
 Until that reset time, open every new round with `--profile claude-only` the same way, asked or not as
-above, instead of letting the peer fail again. A later session learns of the limit from the task's last
-round: `sources.agents[]` in its `findings.json` carries `degraded`, `executor` and `reason`. A degraded `claude` agent is not this case: claude-only
-would fail too, so report it.
+above, instead of letting the peer fail again. When the reason gives no reset time, this holds for the
+rerun only: the next round tries the peer again. A later session finds the limit in the task's newest
+round that ran a non-claude agent, not simply the last round, since a claude-only round has none:
+`sources.agents[]` in that round's `findings.json` carries `degraded`, `executor` and `reason`.
+
+A degraded `claude` agent is not this case: claude-only would fail too, so report it.
 
 One JSON line. `findings` are ordered gating-first, then by file, so edits batch per file.
 
