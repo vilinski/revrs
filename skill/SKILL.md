@@ -50,6 +50,23 @@ the last log line.
 **Look at `degraded` before anything else, whatever the exit code.** If it is not empty, a reviewer
 did not report: the run is not evidence of a clean change, so stop and say which reviewer failed.
 
+**A reviewer stopped by a limit is the one exception.** `degraded_detail` gives each degraded agent's
+`executor` and `reason`. When every degraded agent runs on an executor other than `claude` and its
+reason says rate limited or usage limit, the peer was lost to quota, not to the change: rerun the same
+scope with `--profile claude-only`. Open the next round (`revrs new`), copy the failed round's `input/`
+into it, and run it.
+
+- **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), inside the loop of section 5,
+  or you were told to go on without asking: rerun at once. Say in one line of the report which executor
+  was out, until when (the reason quotes the reset time), and that the rerun had no second vendor.
+- **Otherwise a person is there:** ask before you rerun. The choices are `--profile claude-only` now,
+  the partial review as it is, or a wait until the reset time.
+
+Until that reset time, open every new round with `--profile claude-only` the same way, asked or not as
+above, instead of letting the peer fail again. A later session learns of the limit from the task's last
+round: `sources.agents[]` in its `findings.json` carries `degraded`, `executor` and `reason`. A degraded `claude` agent is not this case: claude-only
+would fail too, so report it.
+
 One JSON line. `findings` are ordered gating-first, then by file, so edits batch per file.
 
 - `sev`, `conf`, `loc`, `title`, `body`, `fix` — what is wrong and the smallest change.
@@ -82,7 +99,8 @@ Open the next round on the same task with its own scope (the cumulative diff fro
 when looping, every exclusion repeated) and run it with `--profile final` unless the fixes spilled
 into code the review has not seen.
 
-Stop on the first of: exit `2` or `3`, or a non-empty `degraded` (report the failure, not a verdict);
+Stop on the first of: exit `2`; exit `3` or a non-empty `degraded` that the limit rule in section 3
+does not cover (report the failure, not a verdict);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
 landing — name it); five rounds. A round in which you fixed a
 gating finding is never the clean exit — the confirming round is.

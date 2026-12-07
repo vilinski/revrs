@@ -265,6 +265,7 @@ pub(super) fn report(sources: &[Source]) -> Report {
         let mut stat = s.stat.clone();
         stat.raised = s.findings.len();
         stat.degraded = !s.ok();
+        stat.reason = s.err.clone().unwrap_or_default();
         rep.stats.tokens += stat.tokens;
         if stat.degraded {
             rep.sources.degraded.push(s.spec.name.clone());

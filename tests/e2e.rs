@@ -157,6 +157,9 @@ fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
     assert!(!err.contains("retrying"), "{err}");
     assert!(err.contains("degraded: agent adversarial rate limited: You’ve hit your usage limit") && err.contains("8:48 AM"), "{err}");
     assert_eq!(b.calls().iter().filter(|c| c["bin"] == "codex").count(), 1);
+    // the report says why, so a caller can tell a usage limit from a crash without the event log
+    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "adversarial").unwrap().clone();
+    assert!(peer["reason"].as_str().unwrap().contains("usage limit") && peer["executor"] == "codex", "{peer}");
     let agents = b.root.join("repo/.revrs/tasks/pr-1/01/agents");
     assert!(!agents.join("adversarial.retry.log").exists());
     // codex said why on stderr only, and the archive has it
