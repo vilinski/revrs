@@ -67,8 +67,10 @@ jobs:
           git switch -c "$branch"
           git commit -q -am "$title"
           git push -q --force origin "$branch"
-          # gh pr view would also find a closed or merged pull request of this branch
-          if [ "$(gh pr list --head "$branch" --state open --json number --jq length)" = 0 ]; then
+          # gh pr view would also find a closed or merged pull request of this branch;
+          # a separate assignment lets bash -e stop the job when gh pr list fails
+          open=$(gh pr list --head "$branch" --state open --json number --jq length)
+          if [ "$open" = 0 ]; then
             gh pr create --base main --head "$branch" --title "$title" \
               --body "Copies skill/SKILL.md of revrs $TAG into this plugin."
           fi
