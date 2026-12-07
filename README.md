@@ -44,8 +44,31 @@ runs in a read-only sandbox, agy and opencode are denied their write tools, and 
 tools but keeps a shell, where only its instructions stop it from writing.
 
 [OPTIMIZATIONS.md](OPTIMIZATIONS.md) describes what is tuned for token cost and for finding and fixing
-defects. **Not yet run against live model CLIs**: the stream decoders are tested on recorded CLI
-output, and whole reviews on stand-in CLIs.
+defects. **Run against a live model CLI with claude only**: a full review on four claude agents works end to end.
+The codex, agy and opencode stream decoders are tested on recorded CLI output, and whole reviews on stand-in CLIs.
+
+## Install
+
+On macOS, or on Linux with Homebrew:
+
+```
+brew install vilinski/tap/revrs
+```
+
+To update, run `brew upgrade revrs`.
+
+On Linux without Homebrew, and on Windows under WSL:
+
+```
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/vilinski/revrs/releases/latest/download/revrs-installer.sh | sh
+```
+
+The installer puts `revrs` into `~/.local/bin` and adds that folder to `PATH` when it is not there.
+To update, run the same command again.
+Each [release](https://github.com/vilinski/revrs/releases) also has an archive for each platform, with a SHA-256 checksum.
+Builds exist for macOS (arm64, x86_64) and Linux (arm64, x86_64, static musl, so any distribution).
+revrs is Unix only: it stops agents through Unix process groups (`setsid`, `kill` on the group) and locks rounds with `flock`, so on Windows it runs under WSL.
 
 ## Build
 
@@ -54,7 +77,7 @@ cargo build --release        # target/release/revrs, one binary, ~3 MB
 cargo test
 ```
 
-Unix only. No test spawns a real model.
+No test spawns a real model.
 
 ## Use
 
