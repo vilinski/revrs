@@ -197,6 +197,9 @@ pub struct SourceStat {
     #[serde(skip_serializing_if = "Usage::is_zero")]
     pub usage: Usage,
     pub raised: usize,
+    /// The runner the profile named, when `--only` moved this agent off it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub moved_from: String,
     pub degraded: bool,
     /// Why a degraded agent reported nothing, as the run recorded it: a caller deciding whether to rerun
     /// on another executor needs to tell a usage limit, with its reset time, from a crash.

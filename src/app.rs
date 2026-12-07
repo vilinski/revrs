@@ -10,7 +10,7 @@ use crate::exec::{Fleet, Opts};
 use crate::finding::{Report, StageRun};
 use crate::pipeline;
 use crate::progress::Progress;
-use crate::prompt::{self, Compose, Set};
+use crate::prompt::{self, AgentSpec, Compose, Profile, Set};
 use crate::task;
 use crate::util::Cancel;
 use clap::Parser;
@@ -64,9 +64,11 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let tasks_dir = Path::new(knobs.get("tasks-dir"));
     let (task_name, round) = (cli.task.clone().ok_or("--task is required")?, cli.round.clone().unwrap_or_default());
     let rc = cli::resolve_context(cli, tasks_dir)?;
-    let profile = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
+    let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
     let lenses: Vec<String> = cli.lenses.iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    let roster = set.roster(profile, &lenses).map_err(|e| format!("resolve roster: {e}"))?;
+    let only: Vec<String> = cli.only.iter().map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect();
+    let profile = &authored.only(&only)?;
+    let (roster, moves) = moved(set, authored, profile, &lenses)?;
     // resolved before this round is claimed, so the round being written is never in its own inventory
     let prior = archive::prior_rounds(&rc.task_dir).map_err(|e| format!("read prior rounds: {e}"))?;
     let arc = Archive::new(tasks_dir, &task_name, &round).map_err(|e| format!("open run archive: {e}"))?;
@@ -111,6 +113,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         set,
         profile,
         roster: roster.clone(),
+        notes: moves,
         compose: Compose { vars: rc.vars(), history: archive::history(&rc.task_dir, &prior) },
         task: task_name,
         round,
@@ -159,6 +162,27 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     };
     std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("report to stdout: {e}"))?;
     Ok(rep.exit_code(gate))
+}
+
+/// The roster of `profile`, each agent `--only` moved off its authored runner marked with that runner,
+/// and one line per agent or stage that moved, so the log says what ran in place of what.
+fn moved(set: &Set, authored: &Profile, profile: &Profile, lenses: &[String]) -> Result<(Vec<AgentSpec>, Vec<String>), String> {
+    let mut roster = set.roster(profile, lenses).map_err(|e| format!("resolve roster: {e}"))?;
+    let before = set.roster(authored, lenses).map_err(|e| format!("resolve roster: {e}"))?;
+    let mut notes = vec![];
+    for (a, b) in roster.iter_mut().zip(&before) {
+        if a.runner != b.runner {
+            a.moved_from = b.runner.to_string();
+            notes.push(format!("agent {}: {} skipped by --only, runs on {}", a.name, b.runner, a.runner));
+        }
+    }
+    for stage in prompt::STAGES {
+        let (b, a) = (set.resolve_stage(authored, stage)?.1, set.resolve_stage(profile, stage)?.1);
+        if a != b {
+            notes.push(format!("stage {stage}: {b} skipped by --only, runs on {a}"));
+        }
+    }
+    Ok((roster, notes))
 }
 
 /// The round's record of itself: the resolved roster, what each agent and stage spent, and which file

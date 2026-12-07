@@ -105,6 +105,9 @@ pub struct AgentSpec {
     pub lenses: Vec<String>,
     #[serde(flatten)]
     pub runner: Runner,
+    /// The runner the profile named, when `--only` moved this agent off it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub moved_from: String,
 }
 
 impl AgentSpec {
@@ -179,6 +182,35 @@ pub struct Profile {
     extends: String,
     agents: Vec<AgentSpec>,
     stages: BTreeMap<String, Runner>,
+}
+
+impl Profile {
+    /// This profile with every runner on an executor outside `only` moved to one on an executor inside
+    /// it: the profile's own runner when that is kept, else the first agent or stage runner that is. The
+    /// whole runner moves, since a model never crosses binaries. An agent keeps its name and lenses, so
+    /// what it looks for, and how rounds compare, stay the same. Errs when nothing here is kept.
+    pub fn only(&self, only: &[String]) -> Result<Profile, String> {
+        if only.is_empty() {
+            return Ok(self.clone());
+        }
+        if let Some(e) = only.iter().find(|e| !EXECUTORS.contains(&e.as_str())) {
+            return Err(format!("--only: unknown executor {e:?}, want one of {EXECUTORS:?}"));
+        }
+        let kept = |r: &Runner| only.contains(&r.executor);
+        let target = std::iter::once(&self.runner)
+            .chain(self.agents.iter().map(|a| &a.runner))
+            .chain(self.stages.values())
+            .find(|r| kept(r))
+            .cloned()
+            .ok_or_else(|| format!("--only {}: profile {} runs nothing on it to move the rest to", only.join(","), self.name))?;
+        let mut p = self.clone();
+        for r in std::iter::once(&mut p.runner).chain(p.stages.values_mut()).chain(p.agents.iter_mut().map(|a| &mut a.runner)) {
+            if !kept(r) {
+                *r = target.clone();
+            }
+        }
+        Ok(p)
+    }
 }
 
 /// A stage prompt: text only. Which runner executes it is the profile's decision.
@@ -334,7 +366,8 @@ impl Set {
         if lens_override.is_empty() {
             return Ok(profile.agents.clone());
         }
-        let spec = AgentSpec { name: "lenses".into(), lenses: lens_override.to_vec(), runner: profile.runner.clone() };
+        let spec =
+            AgentSpec { name: "lenses".into(), lenses: lens_override.to_vec(), runner: profile.runner.clone(), ..Default::default() };
         spec.validate(&self.lenses).map_err(|e| format!("lens override: {e}"))?;
         Ok(vec![spec])
     }
@@ -453,7 +486,7 @@ fn parse_profile(name: &str, meta: &str, body: String) -> Result<Option<Profile>
     let mut agents = Vec::new();
     for a in fm.agents {
         let run = Runner::parse(&a.model).map_err(|e| format!("profile {name}: agent {}: {e}", a.name))?;
-        agents.push(AgentSpec { name: a.name, lenses: a.lenses, runner: run.or(&base) });
+        agents.push(AgentSpec { name: a.name, lenses: a.lenses, runner: run.or(&base), ..Default::default() });
     }
     let mut stages = BTreeMap::new();
     for (stage, over) in fm.stages {
@@ -541,6 +574,19 @@ mod tests {
         let over = set.roster(p, &["bugs".into(), "tests".into()]).unwrap();
         assert_eq!((over.len(), over[0].name.as_str()), (1, "lenses"));
         assert!(set.roster(p, &["nope".into()]).is_err());
+        // --only moves whole runners onto a kept executor, agents and stages alike, and keeps every lens
+        let only = |name: &str, ex: &[&str]| set.profile(name).unwrap().only(&ex.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        let fc = only("final", &["claude"]).unwrap();
+        let fc_roster = set.roster(&fc, &[]).unwrap();
+        assert_eq!(fc_roster[1].runner.to_string(), "claude/opus:high");
+        assert_eq!(fc_roster[1].lenses, vec!["adversarial"]);
+        let fx = only("final", &["codex"]).unwrap();
+        assert!(set.roster(&fx, &[]).unwrap().iter().all(|a| a.runner.to_string() == "codex/gpt-6.2-sol:high"));
+        assert_eq!(set.resolve_stage(&fx, "verify").unwrap().1.executor, "codex");
+        assert_eq!(set.roster(&fx, &["bugs".into()]).unwrap()[0].runner.executor, "codex");
+        assert!(only("comprehensive", &["agy"]).is_err(), "nothing in it runs on agy");
+        assert!(only("comprehensive", &["nope"]).is_err());
+        assert_eq!(set.roster(&only("final", &["claude", "codex"]).unwrap(), &[]).unwrap()[1].runner.executor, "codex");
         assert_eq!(set.origin("lenses/bugs.md").unwrap().layer, "embedded");
         // a roster-only profile composes the body of the one it extends, with its own roster
         let grill = set.profile("grill-me").unwrap();

@@ -51,25 +51,28 @@ the last log line.
 did not report: the run is not evidence of a clean change, so stop and say which reviewer failed.
 
 **A reviewer stopped by a limit is the one exception.** `degraded_detail` gives each degraded agent's
-`executor` and `reason`. When every degraded agent runs on an executor other than `claude` and its
-reason says rate limited or usage limit, the peer was lost to quota, not to the change: rerun the same
-scope with `--profile claude-only`. Open the next round (`revrs new`), copy the failed round's `input/`
-into it, and run it.
+`executor` and `reason`. When every degraded agent's reason says rate limited or usage limit, it was lost
+to quota, not to the change: rerun the same profile with `--only` naming the profile's executors that hit
+no limit (`revrs config` shows each profile's roster and stage runners). Every agent and stage on a
+limited executor then runs on a kept one with its own lenses, so the review keeps its shape, and the
+report marks each moved agent with `moved_from`. Open the next round (`revrs new`), copy the failed
+round's `input/` into it, and run it.
 
 - **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), inside the loop of section 5,
   or you were told to go on without asking: rerun at once. Say in one line of the report which executor
-  was out, until when (the reason quotes the reset time when the CLI gave one), and that the rerun had
-  no second vendor.
-- **Otherwise a person is there:** ask before you rerun. The choices are `--profile claude-only` now,
+  was out, until when (the reason quotes the reset time when the CLI gave one), and which agents ran
+  without their own vendor.
+- **Otherwise a person is there:** ask before you rerun. The choices are `--only <kept executors>` now,
   the partial review as it is, or a wait until the reset time.
 
-Until that reset time, open every new round with `--profile claude-only` the same way, asked or not as
-above, instead of letting the peer fail again. When the reason gives no reset time, this holds for the
-rerun only: the next round tries the peer again. A later session finds the limit in the task's newest
-round that ran a non-claude agent, not simply the last round, since a claude-only round has none:
-`sources.agents[]` in that round's `findings.json` carries `degraded`, `executor` and `reason`.
+Until that reset time, run every new round with the same `--only`, asked or not as above, instead of
+letting the limited executor fail again. When the reason gives no reset time, keep `--only` for the rest
+of this session. A later session finds the limit in the task's newest round that started the limited
+executor, not simply the last round: in that round's `findings.json`, `sources.agents[]` carries
+`degraded`, `executor` and `reason`, and an agent with `moved_from` ran under `--only` and did not start it.
 
-A degraded `claude` agent is not this case: claude-only would fail too, so report it.
+When the limited executors are the only ones the profile has, `--only` has nothing to move to and exits
+`2`: report the limit and its reset time.
 
 One JSON line. `findings` are ordered gating-first, then by file, so edits batch per file.
 
@@ -106,5 +109,5 @@ into code the review has not seen.
 Stop on the first of: exit `2`; exit `3` or a non-empty `degraded` that the limit rule in section 3
 does not cover (report the failure, not a verdict);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
-landing — name it); five rounds. A round in which you fixed a
+landing — name it); five rounds, not counting a limit rerun from section 3. A round in which you fixed a
 gating finding is never the clean exit — the confirming round is.

@@ -52,6 +52,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             lenses: spec.lenses.clone(),
             executor: spec.runner.executor.clone(),
             requested_model: spec.runner.model.clone(),
+            moved_from: spec.moved_from.clone(),
             effort: spec.runner.effort.clone(),
             ..Default::default()
         },
@@ -284,7 +285,7 @@ mod tests {
     use crate::prompt::Runner;
 
     fn spec() -> AgentSpec {
-        AgentSpec { name: "bugs+impl".into(), lenses: vec!["bugs".into(), "impl".into()], runner: Runner::default() }
+        AgentSpec { name: "bugs+impl".into(), lenses: vec!["bugs".into(), "impl".into()], runner: Runner::default(), ..Default::default() }
     }
 
     #[test]

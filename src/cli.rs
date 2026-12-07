@@ -30,6 +30,9 @@ pub struct Cli {
     /// lens set replacing the profile roster
     #[arg(long, global = true, value_delimiter = ',')]
     pub lenses: Vec<String>,
+    /// executors this run may start; an agent or stage on another moves to a runner of the profile on one of these
+    #[arg(long, global = true, value_delimiter = ',')]
+    pub only: Vec<String>,
     /// directory the review subprocesses run in
     #[arg(long, global = true)]
     pub workdir: Option<PathBuf>,

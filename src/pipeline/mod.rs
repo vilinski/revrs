@@ -36,6 +36,8 @@ pub struct Config<'a> {
     pub set: &'a Set,
     pub profile: &'a Profile,
     pub roster: Vec<AgentSpec>,
+    /// Lines the log opens with, after the resolved launch: what `--only` moved.
+    pub notes: Vec<String>,
     pub compose: Compose,
     pub task: String,
     pub round: String,
@@ -285,6 +287,9 @@ fn stages(ctx: &Ctx<'_>) -> Result<Report, String> {
     let cfg = ctx.cfg;
     let started = Utc::now();
     ctx.emit(Event { launch: Some(launch(cfg)), ..Event::new(K_RESOLVED, "", "") });
+    for note in &cfg.notes {
+        ctx.emit(Event::new(K_NOTE, "", note.clone()));
+    }
     // checked after a stage returns and before its error: find still succeeds when one source finished
     // before the cancel, and verify absorbs one as degraded groups, so neither says the run was stopped
     let canceled = |stage: &str| -> Result<(), String> {

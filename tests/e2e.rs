@@ -171,6 +171,20 @@ fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
 }
 
 #[test]
+fn only_moves_a_peer_onto_a_kept_executor_and_keeps_its_lens() {
+    let b = Bench::new("only");
+    let (code, rep, err) = b.review("01", &["--only", "claude"], &[("FAKE_CODEX_FAIL", "1")]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(b.calls().iter().filter(|c| c["bin"] == "codex").count(), 0, "codex is never started");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]));
+    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "adversarial").unwrap().clone();
+    assert_eq!((peer["executor"].as_str(), peer["moved_from"].as_str()), (Some("claude"), Some("codex/gpt-6.2-sol:high")), "{peer}");
+    assert!(err.contains("agent adversarial: codex/gpt-6.2-sol:high skipped by --only, runs on claude/opus:high"), "{err}");
+    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap().clone();
+    assert!(bugs.get("moved_from").is_none(), "an agent left in place carries no mark: {bugs}");
+}
+
+#[test]
 fn the_archive_is_private_to_its_user() {
     use std::os::unix::fs::PermissionsExt;
     let b = Bench::new("private");
@@ -243,6 +257,8 @@ fn a_bad_invocation_is_a_tool_error_and_creates_nothing() {
         vec!["--round", "01"],
         vec!["--task", "pr-1", "--round", "01", "--profile", "missing"],
         vec!["--task", "pr-1", "--round", "01", "--fail-on", "blocker"],
+        vec!["--task", "pr-1", "--round", "01", "--only", "agy"],
+        vec!["--task", "pr-1", "--round", "01", "--only", "nope"],
     ] {
         let out = b.cmd(&args, &[]);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

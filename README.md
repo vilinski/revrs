@@ -38,6 +38,8 @@ flowchart TD
 
 A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
 An agent refused by a rate or usage limit is not retried: it is marked degraded at once, with the reason the CLI gave.
+Rerun with `--only` naming the executors still available: each agent and stage on another executor moves to
+one of the profile's runners on a kept executor, keeping its lenses, and the report marks it `moved_from`.
 Nothing an agent reported is dropped after find: what dedupe does not group is kept as it is, and
 what a verifier does not judge is reported `unverified`. Fixing is the caller's part: revrs reads and
 reports, and never changes the tree. Its agents are held to reading as far as each CLI allows: codex
@@ -79,6 +81,7 @@ finding `new` or `recurring`.
 |---|---|---|
 | `--profile` | `comprehensive` | the roster to run; `revrs config` lists them |
 | `--lenses` | | one agent carrying the named lenses, instead of the profile's roster |
+| `--only` | | executors the run may start, e.g. `claude` or `claude,agy`; the rest move onto them, or the run fails with `2` when the profile has nothing on them |
 | `--format` | `json` | `json` full report; `compact` one line carrying what a fixer acts on; `markdown` for a person |
 | `--fail-on` | `minor` | lowest severity that makes the exit code `1` |
 | `--min-confidence` | `0` | drop findings below this confidence |
