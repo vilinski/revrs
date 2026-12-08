@@ -99,7 +99,11 @@ impl<W: Write> Progress<W> {
         let at = rep.stats.finished_at;
         // most of a round's tokens are cache reads, billed at a tenth of input: the share says why a large
         // count can be cheap
-        let share = rep.cache_read_share().map(|p| format!(" ({p}% cache reads)")).unwrap_or_default();
+        let share = match rep.cache_read_share() {
+            Some((p, true)) => format!(" ({p}% cache reads)"),
+            Some((p, false)) => format!(" (at least {p}% cache reads)"),
+            None => String::new(),
+        };
         let mut src = format!(
             "{}, sources {}/{}, {} tokens{share}",
             fmt_duration(Duration::from_millis(rep.stats.duration_ms.max(0) as u64)),
@@ -196,6 +200,12 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("1000 tokens (80% cache reads)"), "{out}");
+        // codex gives one total and no breakdown: its tokens count as no cache reads, so the share is a floor
+        rep.stats.tokens = 2000;
+        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
+        pr.finish(&rep);
+        let out = String::from_utf8(pr.out).unwrap();
+        assert!(out.contains("2000 tokens (at least 40% cache reads)"), "{out}");
         // without a usage breakdown there is no share to show
         let mut pr = Progress::new(Vec::new(), false, false, vec![]);
         pr.finish(&Report { stats: crate::finding::Stats { tokens: 5, ..Default::default() }, ..Default::default() });

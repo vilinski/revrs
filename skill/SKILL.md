@@ -62,7 +62,7 @@ limited executor then runs on a kept one with its own lenses, so the review keep
 compact report lists each moved agent in `moved_from` with the runner the profile named. Open the next round (`revrs new`), copy the failed
 round's `input/` into it, and run it.
 
-- **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), inside the loop of section 5,
+- **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), while you loop (section 5),
   or you were told to go on without asking: rerun at once. Say in one line of the report which executor
   was out, until when (the reason quotes the reset time when the CLI gave one), and which agents ran
   without their own vendor.
@@ -106,6 +106,9 @@ Run tests and the linter. Commit locally; never push without being asked.
 
 ## 5. Re-review
 
+You loop when the user asked you to repeat review and fix until the review is clean ("loop it", "until
+clean"): then you open each next round without asking. Otherwise you re-review once, when asked.
+
 Open the next round on the same task with its own scope (the cumulative diff from the starting commit
 when looping, every exclusion repeated) and run it with `--profile final` unless the fixes spilled
 into code the review has not seen.
@@ -116,7 +119,7 @@ does not cover (report the failure, not a verdict);
 landing — name it); five rounds, not counting a limit rerun from section 3. A round in which you fixed a
 gating finding is never the clean exit; the confirming round is.
 
-One exception, only when a person is there (not headless, not in this loop, not told to go on alone):
+One exception, only when you do not loop and a person reads each round (not headless, not told to go on alone):
 when every fix since the last round changes only the lines its finding names, and each comes with a
 test that failed before the fix and passes now, you may stop without a confirming round. Name each
 such fix and its test in the report, and say that nobody reviewed the fix again.

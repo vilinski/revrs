@@ -444,14 +444,15 @@ impl Report {
         v
     }
 
-    /// The share of cache reads, in percent, of the tokens that agents and stages broke down by kind;
-    /// None when no process gave a breakdown.
-    pub fn cache_read_share(&self) -> Option<u64> {
+    /// The share of cache reads in all tokens of the run, in percent, and whether it is exact. A process
+    /// that gives no breakdown (codex reports one total) adds its tokens as if none were cache reads, so
+    /// the share is then a lower bound. None when no process gave a breakdown.
+    pub fn cache_read_share(&self) -> Option<(u64, bool)> {
         let mut u = Usage::default();
         self.sources.agents.iter().for_each(|a| u.add(a.usage));
         self.stats.stages.iter().for_each(|s| u.add(s.usage));
-        let total = u.total();
-        (total > 0).then(|| (u.cache_read * 100 + total / 2) / total)
+        let total = self.stats.tokens.max(u.total());
+        (u.total() > 0).then(|| ((u.cache_read * 100 + total / 2) / total, u.total() >= total))
     }
 
     /// The report as an agent that is about to fix things needs it: one line of JSON, gating findings in
