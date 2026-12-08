@@ -1,6 +1,6 @@
 ---
 name: revrs
-description: Run a multi-agent review of a branch, PR, plan or document with revrs, then fix what it finds and re-review. Use when asked to "revrs this", review a change with several models, or loop review-fix until clean.
+description: Run a multi-agent review of a branch, PR, plan or document with revrs and report the findings; when asked, fix them and re-review. Use when asked to "revrs this", review a change with several models, fix what a review found, or loop review-fix until clean.
 ---
 # revrs
 
@@ -59,13 +59,13 @@ did not report: the run is not evidence of a clean change, so stop and say which
 to quota, not to the change: rerun the same profile with `--only` naming the profile's executors that hit
 no limit (`revrs config` shows each profile's roster and stage runners). Every agent and stage on a
 limited executor then runs on a kept one with its own lenses, so the review keeps its shape, and the
-report marks each moved agent with `moved_from`. Open the next round (`revrs new`), copy the failed
-round's `input/` into it, and run it.
+compact report lists each moved agent in `moved_from` with the runner the profile named. Open the next
+round (`revrs new`), copy the failed round's `input/` into it, and run it.
 
-- **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), inside the loop of section 5,
-  or you were told to go on without asking: rerun at once. Say in one line of the report which executor
-  was out, until when (the reason quotes the reset time when the CLI gave one), and which agents ran
-  without their own vendor.
+- **Nobody can answer**: you run headless (`claude -p`, CI, a schedule), were told to go on without
+  asking, or loop (section 5): rerun at once. Say in one line of the report which executor was out,
+  until when (the reason quotes the reset time when the CLI gave one), and which agents ran without
+  their own vendor.
 - **Otherwise a person is there:** ask before you rerun. The choices are `--only <kept executors>` now,
   the partial review as it is, or a wait until the reset time.
 
@@ -93,6 +93,9 @@ the user: never edit code to resolve one.
 
 ## 4. Fix
 
+Fix only when the user asked for fixes or for a loop. A request for a review alone ends with the
+report of section 3, headless or not.
+
 For each finding you act on:
 
 1. Where the finding names a trigger, write the test for it first and watch it fail. A test written
@@ -106,6 +109,11 @@ Run tests and the linter. Commit locally; never push without being asked.
 
 ## 5. Re-review
 
+You loop when the user asked you to repeat review and fix until the review is clean ("loop it", "until
+clean"), and also when you fix while nobody can answer (section 3 says when). Then you open each next
+round without asking. Otherwise a person reads each
+round: ask before you open the next one.
+
 Open the next round on the same task with its own scope (the cumulative diff from the starting commit
 when looping, every exclusion repeated) and run it with `--profile final` unless the fixes spilled
 into code the review has not seen.
@@ -114,4 +122,9 @@ Stop on the first of: exit `2`; exit `3` or a non-empty `degraded` that the limi
 does not cover (report the failure, not a verdict);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
 landing — name it); five rounds, not counting a limit rerun from section 3. A round in which you fixed a
-gating finding is never the clean exit — the confirming round is.
+gating finding is never the clean exit; the confirming round is.
+
+One exception, only when you do not loop:
+when every fix since the last round changes only the lines its finding names, and each comes with a
+test that failed before the fix and passes now, you may stop without a confirming round. Name each
+such fix and its test in the report, and say that nobody reviewed the fix again.

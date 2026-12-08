@@ -424,7 +424,11 @@ impl Report {
                 } else {
                     "ok"
                 };
-                out.push(format!("| {} | {} | {} | {} | {} | {} | {} |", a.name, a.executor, model, a.effort, a.tokens, a.raised, status));
+                let moved = if a.moved_from.is_empty() { String::new() } else { format!(", moved from {}", a.moved_from) };
+                out.push(format!(
+                    "| {} | {} | {} | {} | {} | {} | {}{} |",
+                    a.name, a.executor, model, a.effort, a.tokens, a.raised, status, moved
+                ));
             }
             out.push(String::new());
         }
@@ -438,6 +442,20 @@ impl Report {
         let mut v: Vec<&Finding> = self.findings.iter().collect();
         v.sort_by_key(|f| sev_order(&f.severity));
         v
+    }
+
+    /// The share of cache reads in all tokens of the run, in percent, and whether it is exact. A process
+    /// that gives no breakdown (codex reports one total) adds its tokens as if none were cache reads, so
+    /// the share is then a lower bound. None when no process gave a breakdown.
+    pub fn cache_read_share(&self) -> Option<(u64, bool)> {
+        let mut u = Usage::default();
+        self.sources.agents.iter().for_each(|a| u.add(a.usage));
+        self.stats.stages.iter().for_each(|s| u.add(s.usage));
+        let total = self.stats.tokens.max(u.total());
+        // a floor must not round up past the real share
+        let exact = u.total() >= total;
+        let half = if exact { total / 2 } else { 0 };
+        (u.total() > 0).then(|| ((u.cache_read * 100 + half) / total, exact))
     }
 
     /// The report as an agent that is about to fix things needs it: one line of JSON, gating findings in
@@ -514,6 +532,12 @@ impl Report {
             "duration_ms": self.stats.duration_ms,
             "archive": archive,
         });
+        // only under --only: which agent ran without its own vendor, and which runner the profile named
+        let moved: Map<String, Value> =
+            self.sources.agents.iter().filter(|a| !a.moved_from.is_empty()).map(|a| (a.name.clone(), json!(a.moved_from))).collect();
+        if !moved.is_empty() {
+            out["moved_from"] = Value::Object(moved);
+        }
         if !self.warnings.is_empty() {
             out["warnings"] = json!(self.warnings);
         }
@@ -761,6 +785,35 @@ mod tests {
         assert_eq!(c["findings"][0]["body"], "explained");
         assert!(c["findings"][1].get("body").is_none(), "a finding below the gate drops its body");
         assert!(rep.clone().above(90).findings.is_empty());
+    }
+
+    #[test]
+    fn a_moved_agent_shows_in_compact_and_markdown() {
+        let mut rep = Report { findings: vec![f("j", "a.go", 2, MAJOR, "bug")], ..Default::default() };
+        rep.sources.agents = vec![
+            SourceStat { name: "bugs".into(), executor: "claude".into(), raised: 1, ..Default::default() },
+            SourceStat {
+                name: "adversarial".into(),
+                executor: "claude".into(),
+                requested_model: "opus".into(),
+                effort: "high".into(),
+                moved_from: "codex/gpt-6.2-sol:high".into(),
+                ..Default::default()
+            },
+        ];
+        // the skill reads compact: it has to see which agent ran without its own vendor
+        let c: Value = serde_json::from_str(&rep.compact(MAJOR, "/arc")).unwrap();
+        assert_eq!(c["moved_from"], serde_json::json!({"adversarial": "codex/gpt-6.2-sol:high"}));
+        let md = rep.markdown();
+        assert!(
+            md.contains("| adversarial | claude | opus | high | 0 | 0 | ok, nothing raised, moved from codex/gpt-6.2-sol:high |"),
+            "{md}"
+        );
+        assert!(md.contains("| bugs | claude | - |  | 0 | 1 | ok |"), "{md}");
+        // a run without --only keeps the compact line as it was
+        rep.sources.agents[1].moved_from.clear();
+        let c: Value = serde_json::from_str(&rep.compact(MAJOR, "/arc")).unwrap();
+        assert!(c.get("moved_from").is_none(), "{c}");
     }
 
     #[test]

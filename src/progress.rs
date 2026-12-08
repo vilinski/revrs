@@ -97,8 +97,15 @@ impl<W: Write> Progress<W> {
     /// The run's closing summary, which the pipeline emits no event for.
     pub fn finish(&mut self, rep: &Report) {
         let at = rep.stats.finished_at;
+        // most of a round's tokens are cache reads, billed at a tenth of input: the share says why a large
+        // count can be cheap
+        let share = match rep.cache_read_share() {
+            Some((p, true)) => format!(" ({p}% cache reads)"),
+            Some((p, false)) => format!(" (at least {p}% cache reads)"),
+            None => String::new(),
+        };
         let mut src = format!(
-            "{}, sources {}/{}, {} tokens",
+            "{}, sources {}/{}, {} tokens{share}",
             fmt_duration(Duration::from_millis(rep.stats.duration_ms.max(0) as u64)),
             rep.sources.reported,
             rep.sources.expected,
@@ -172,20 +179,38 @@ mod tests {
 
     #[test]
     fn summary() {
+        let finish = |rep: &Report| {
+            let mut pr = Progress::new(Vec::new(), false, false, vec![]);
+            pr.finish(rep);
+            String::from_utf8(pr.out).unwrap()
+        };
         let mut rep = Report::default();
         rep.sources.expected = 2;
         rep.sources.reported = 1;
         rep.sources.degraded = vec!["peer".into()];
         rep.findings = vec![crate::finding::Finding { severity: "major".into(), ..Default::default() }];
         rep.warnings = vec!["w".into()];
-        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
-        pr.finish(&rep);
-        let out = String::from_utf8(pr.out).unwrap();
+        rep.stats.tokens = 1000;
+        let usage = |input, cache_read| crate::finding::Usage { input, cache_read, ..Default::default() };
+        rep.sources.agents = vec![crate::finding::SourceStat { usage: usage(100, 600), ..Default::default() }];
+        rep.stats.stages = vec![crate::finding::StageRun { usage: usage(100, 200), ..Default::default() }];
+        let out = finish(&rep);
         assert!(
             out.contains("sources 1/2")
                 && out.contains("DEGRADED: peer")
                 && out.contains("1 findings: 1 major")
-                && out.contains("warning: w")
+                && out.contains("warning: w"),
+            "{out}"
         );
+        assert!(out.contains("1000 tokens (80% cache reads)"), "{out}");
+        // codex gives one total and no breakdown: its tokens count as no cache reads, so the share is a floor
+        rep.stats.tokens = 2000;
+        assert!(finish(&rep).contains("2000 tokens (at least 40% cache reads)"));
+        // 800 of 2001 is 39.98%: a floor rounds down
+        rep.stats.tokens = 2001;
+        assert!(finish(&rep).contains("2001 tokens (at least 39% cache reads)"));
+        // without a usage breakdown there is no share to show
+        let bare = Report { stats: crate::finding::Stats { tokens: 5, ..Default::default() }, ..Default::default() };
+        assert!(finish(&bare).contains(", 5 tokens, "));
     }
 }
