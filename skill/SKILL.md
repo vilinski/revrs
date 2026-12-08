@@ -1,6 +1,6 @@
 ---
 name: revrs
-description: Run a multi-agent review of a branch, PR, plan or document with revrs, then fix what it finds and re-review. Use when asked to "revrs this", review a change with several models, or loop review-fix until clean.
+description: Run a multi-agent review of a branch, PR, plan or document with revrs and report the findings; when asked, fix them and re-review. Use when asked to "revrs this", review a change with several models, fix what a review found, or loop review-fix until clean.
 ---
 # revrs
 
@@ -63,9 +63,9 @@ compact report lists each moved agent in `moved_from` with the runner the profil
 round (`revrs new`), copy the failed round's `input/` into it, and run it.
 
 - **Nobody can answer**: you run headless (`claude -p`, CI, a schedule), were told to go on without
-  asking, or loop (section 5): rerun at once. Say in one line of the report which executor
-  was out, until when (the reason quotes the reset time when the CLI gave one), and which agents ran
-  without their own vendor.
+  asking, or loop (section 5): rerun at once. Say in one line of the report which executor was out,
+  until when (the reason quotes the reset time when the CLI gave one), and which agents ran without
+  their own vendor.
 - **Otherwise a person is there:** ask before you rerun. The choices are `--only <kept executors>` now,
   the partial review as it is, or a wait until the reset time.
 
