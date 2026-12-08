@@ -452,7 +452,10 @@ impl Report {
         self.sources.agents.iter().for_each(|a| u.add(a.usage));
         self.stats.stages.iter().for_each(|s| u.add(s.usage));
         let total = self.stats.tokens.max(u.total());
-        (u.total() > 0).then(|| ((u.cache_read * 100 + total / 2) / total, u.total() >= total))
+        // a floor must not round up past the real share
+        let exact = u.total() >= total;
+        let half = if exact { total / 2 } else { 0 };
+        (u.total() > 0).then(|| ((u.cache_read * 100 + half) / total, exact))
     }
 
     /// The report as an agent that is about to fix things needs it: one line of JSON, gating findings in

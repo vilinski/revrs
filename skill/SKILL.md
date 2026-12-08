@@ -107,7 +107,7 @@ Run tests and the linter. Commit locally; never push without being asked.
 ## 5. Re-review
 
 You loop when the user asked you to repeat review and fix until the review is clean ("loop it", "until
-clean"): then you open each next round without asking. Otherwise you re-review once, when asked.
+clean"): then you open each next round without asking. Otherwise ask before you open each next round.
 
 Open the next round on the same task with its own scope (the cumulative diff from the starting commit
 when looping, every exclusion repeated) and run it with `--profile final` unless the fixes spilled

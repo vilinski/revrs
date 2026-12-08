@@ -206,6 +206,12 @@ mod tests {
         pr.finish(&rep);
         let out = String::from_utf8(pr.out).unwrap();
         assert!(out.contains("2000 tokens (at least 40% cache reads)"), "{out}");
+        // 800 of 2001 is 39.98%: a floor rounds down
+        rep.stats.tokens = 2001;
+        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
+        pr.finish(&rep);
+        let out = String::from_utf8(pr.out).unwrap();
+        assert!(out.contains("2001 tokens (at least 39% cache reads)"), "{out}");
         // without a usage breakdown there is no share to show
         let mut pr = Progress::new(Vec::new(), false, false, vec![]);
         pr.finish(&Report { stats: crate::finding::Stats { tokens: 5, ..Default::default() }, ..Default::default() });
