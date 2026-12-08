@@ -97,8 +97,11 @@ impl<W: Write> Progress<W> {
     /// The run's closing summary, which the pipeline emits no event for.
     pub fn finish(&mut self, rep: &Report) {
         let at = rep.stats.finished_at;
+        // most of a round's tokens are cache reads, billed at a tenth of input: the share says why a large
+        // count can be cheap
+        let share = rep.cache_read_share().map(|p| format!(" ({p}% cache reads)")).unwrap_or_default();
         let mut src = format!(
-            "{}, sources {}/{}, {} tokens",
+            "{}, sources {}/{}, {} tokens{share}",
             fmt_duration(Duration::from_millis(rep.stats.duration_ms.max(0) as u64)),
             rep.sources.reported,
             rep.sources.expected,
@@ -178,6 +181,10 @@ mod tests {
         rep.sources.degraded = vec!["peer".into()];
         rep.findings = vec![crate::finding::Finding { severity: "major".into(), ..Default::default() }];
         rep.warnings = vec!["w".into()];
+        rep.stats.tokens = 1000;
+        let usage = |input, cache_read| crate::finding::Usage { input, cache_read, ..Default::default() };
+        rep.sources.agents = vec![crate::finding::SourceStat { usage: usage(100, 600), ..Default::default() }];
+        rep.stats.stages = vec![crate::finding::StageRun { usage: usage(100, 200), ..Default::default() }];
         let mut pr = Progress::new(Vec::new(), false, false, vec![]);
         pr.finish(&rep);
         let out = String::from_utf8(pr.out).unwrap();
@@ -185,7 +192,14 @@ mod tests {
             out.contains("sources 1/2")
                 && out.contains("DEGRADED: peer")
                 && out.contains("1 findings: 1 major")
-                && out.contains("warning: w")
+                && out.contains("warning: w"),
+            "{out}"
         );
+        assert!(out.contains("1000 tokens (80% cache reads)"), "{out}");
+        // without a usage breakdown there is no share to show
+        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
+        pr.finish(&Report { stats: crate::finding::Stats { tokens: 5, ..Default::default() }, ..Default::default() });
+        let out = String::from_utf8(pr.out).unwrap();
+        assert!(out.contains(", 5 tokens, "), "{out}");
     }
 }

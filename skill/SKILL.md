@@ -59,7 +59,7 @@ did not report: the run is not evidence of a clean change, so stop and say which
 to quota, not to the change: rerun the same profile with `--only` naming the profile's executors that hit
 no limit (`revrs config` shows each profile's roster and stage runners). Every agent and stage on a
 limited executor then runs on a kept one with its own lenses, so the review keeps its shape, and the
-report marks each moved agent with `moved_from`. Open the next round (`revrs new`), copy the failed
+compact report lists each moved agent in `moved_from` with the runner the profile named. Open the next round (`revrs new`), copy the failed
 round's `input/` into it, and run it.
 
 - **Nobody is watching** — you run headless (`claude -p`, CI, a schedule), inside the loop of section 5,
@@ -114,4 +114,9 @@ Stop on the first of: exit `2`; exit `3` or a non-empty `degraded` that the limi
 does not cover (report the failure, not a verdict);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
 landing — name it); five rounds, not counting a limit rerun from section 3. A round in which you fixed a
-gating finding is never the clean exit — the confirming round is.
+gating finding is never the clean exit; the confirming round is.
+
+One exception, only when a person is there (not headless, not in this loop, not told to go on alone):
+when every fix since the last round changes only the lines its finding names, and each comes with a
+test that failed before the fix and passes now, you may stop without a confirming round. Name each
+such fix and its test in the report, and say that nobody reviewed the fix again.
