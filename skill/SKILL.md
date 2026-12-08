@@ -62,7 +62,8 @@ limited executor then runs on a kept one with its own lenses, so the review keep
 compact report lists each moved agent in `moved_from` with the runner the profile named. Open the next
 round (`revrs new`), copy the failed round's `input/` into it, and run it.
 
-- **You loop** (section 5 says when, headless runs included): rerun at once. Say in one line of the report which executor
+- **Nobody can answer**: you run headless (`claude -p`, CI, a schedule), were told to go on without
+  asking, or loop (section 5): rerun at once. Say in one line of the report which executor
   was out, until when (the reason quotes the reset time when the CLI gave one), and which agents ran
   without their own vendor.
 - **Otherwise a person is there:** ask before you rerun. The choices are `--only <kept executors>` now,
