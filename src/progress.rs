@@ -179,6 +179,11 @@ mod tests {
 
     #[test]
     fn summary() {
+        let finish = |rep: &Report| {
+            let mut pr = Progress::new(Vec::new(), false, false, vec![]);
+            pr.finish(rep);
+            String::from_utf8(pr.out).unwrap()
+        };
         let mut rep = Report::default();
         rep.sources.expected = 2;
         rep.sources.reported = 1;
@@ -189,9 +194,7 @@ mod tests {
         let usage = |input, cache_read| crate::finding::Usage { input, cache_read, ..Default::default() };
         rep.sources.agents = vec![crate::finding::SourceStat { usage: usage(100, 600), ..Default::default() }];
         rep.stats.stages = vec![crate::finding::StageRun { usage: usage(100, 200), ..Default::default() }];
-        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
-        pr.finish(&rep);
-        let out = String::from_utf8(pr.out).unwrap();
+        let out = finish(&rep);
         assert!(
             out.contains("sources 1/2")
                 && out.contains("DEGRADED: peer")
@@ -202,20 +205,12 @@ mod tests {
         assert!(out.contains("1000 tokens (80% cache reads)"), "{out}");
         // codex gives one total and no breakdown: its tokens count as no cache reads, so the share is a floor
         rep.stats.tokens = 2000;
-        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
-        pr.finish(&rep);
-        let out = String::from_utf8(pr.out).unwrap();
-        assert!(out.contains("2000 tokens (at least 40% cache reads)"), "{out}");
+        assert!(finish(&rep).contains("2000 tokens (at least 40% cache reads)"));
         // 800 of 2001 is 39.98%: a floor rounds down
         rep.stats.tokens = 2001;
-        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
-        pr.finish(&rep);
-        let out = String::from_utf8(pr.out).unwrap();
-        assert!(out.contains("2001 tokens (at least 39% cache reads)"), "{out}");
+        assert!(finish(&rep).contains("2001 tokens (at least 39% cache reads)"));
         // without a usage breakdown there is no share to show
-        let mut pr = Progress::new(Vec::new(), false, false, vec![]);
-        pr.finish(&Report { stats: crate::finding::Stats { tokens: 5, ..Default::default() }, ..Default::default() });
-        let out = String::from_utf8(pr.out).unwrap();
-        assert!(out.contains(", 5 tokens, "), "{out}");
+        let bare = Report { stats: crate::finding::Stats { tokens: 5, ..Default::default() }, ..Default::default() };
+        assert!(finish(&bare).contains(", 5 tokens, "));
     }
 }

@@ -110,8 +110,8 @@ Run tests and the linter. Commit locally; never push without being asked.
 ## 5. Re-review
 
 You loop when the user asked you to repeat review and fix until the review is clean ("loop it", "until
-clean"), and also when you fix while nobody can answer: you run headless (`claude -p`, CI, a schedule) or
-were told to go on without asking. Then you open each next round without asking. Otherwise a person reads each
+clean"), and also when you fix while nobody can answer (section 3 says when). Then you open each next
+round without asking. Otherwise a person reads each
 round: ask before you open the next one.
 
 Open the next round on the same task with its own scope (the cumulative diff from the starting commit

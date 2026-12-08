@@ -417,18 +417,18 @@ impl Report {
                     (m, r) => format!("{m} (requested {r})"),
                 };
                 // an agent that answered and raised nothing is the shape a broken one takes
-                let mut status = if a.degraded {
+                let status = if a.degraded {
                     "degraded"
                 } else if a.raised == 0 {
                     "ok, nothing raised"
                 } else {
                     "ok"
-                }
-                .to_string();
-                if !a.moved_from.is_empty() {
-                    status += &format!(", moved from {}", a.moved_from);
-                }
-                out.push(format!("| {} | {} | {} | {} | {} | {} | {} |", a.name, a.executor, model, a.effort, a.tokens, a.raised, status));
+                };
+                let moved = if a.moved_from.is_empty() { String::new() } else { format!(", moved from {}", a.moved_from) };
+                out.push(format!(
+                    "| {} | {} | {} | {} | {} | {} | {}{} |",
+                    a.name, a.executor, model, a.effort, a.tokens, a.raised, status, moved
+                ));
             }
             out.push(String::new());
         }
