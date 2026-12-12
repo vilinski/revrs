@@ -35,6 +35,7 @@ pub struct Config<'a> {
     pub archive: &'a Archive,
     pub set: &'a Set,
     pub profile: &'a Profile,
+    pub reused: Option<Report>,
     pub roster: Vec<AgentSpec>,
     /// Lines the log opens with, after the resolved launch: what `--only` moved.
     pub notes: Vec<String>,

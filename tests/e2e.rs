@@ -325,3 +325,53 @@ fn prompts_skip_absent_inputs_and_keep_the_review_contract() {
     }
     assert_eq!(prompt.matches("## Severity bar").count(), 1);
 }
+
+#[test]
+fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
+    let b = Bench::new("recover");
+    let keyed = |run: &str, rev: &str, extra: &[&str], changed: bool| {
+        b.round(run);
+        let input = b.root.join("repo/.revrs/tasks/pr-1").join(run).join("input");
+        if changed {
+            std::fs::write(input.join("goal.md"), "another goal").unwrap();
+        }
+        let key = b.root.join("key.json");
+        let out = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/review_key.py"))
+            .arg(rev.repeat(40))
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        std::fs::write(&key, out.stdout).unwrap();
+        let mut args = vec!["--task", "pr-1", "--round", run, "--profile", "focused", "--review-key", key.to_str().unwrap()];
+        args.extend(extra);
+        b.cmd(&args, &[("FAKE_CODEX_FAIL", "1")])
+    };
+    let first = keyed("01", "a", &[], false);
+    assert_eq!(first.status.code(), Some(1), "{}", String::from_utf8_lossy(&first.stderr));
+    let before = b.calls().len();
+    let retry = ["--only", "claude", "--reuse-find", "01"];
+    for out in [
+        keyed("02", "b", &retry, false),
+        keyed("03", "a", &retry, true),
+        keyed("04", "a", &[&retry[..], &["--max-parallel", "1"]].concat(), false),
+    ] {
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("reuse refused"));
+    }
+    assert_eq!(b.calls().len(), before);
+    let result = keyed("05", "a", &retry, false);
+    assert_eq!(result.status.code(), Some(1), "{}", String::from_utf8_lossy(&result.stderr));
+    let rep: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let cached = &rep["sources"]["agents"][0];
+    assert_eq!(cached["reused_from"], "01");
+    assert_eq!(cached["tokens"], 0);
+    assert!(cached.get("usage").is_none());
+    assert_eq!(rep["findings"][0]["sources"], serde_json::json!(["bugs", "adversarial"]));
+    assert_eq!(rep["findings"][0]["verdict"], "confirmed");
+    assert_eq!(b.calls().len(), before + 3);
+    assert!(!b.artifact("05/prompts/agents/adversarial.md").contains("Prior rounds"));
+    std::fs::write(b.root.join("repo/.revrs/tasks/pr-1/01/stages/1-found.json"), "{}").unwrap();
+    assert_eq!(keyed("06", "a", &retry, false).status.code(), Some(2));
+}

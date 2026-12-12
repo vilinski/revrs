@@ -41,6 +41,20 @@ they did, and is told not to report what a compiler or linter would catch.
 
 ## 2. Run
 
+For optional quota recovery, use a verified immutable checkout and trusted local archive.
+Copy the project profile into input/profile.md if the round would inherit it.
+Generate a fresh key outside the task with the caller utility from the revrs checkout.
+
+```sh
+key=$(mktemp)
+python3 tools/review_key.py "$HEAD_SHA" "$(dirname "$scope")" > "$key" || exit 1
+```
+
+Add `--review-key "$key"` to the initial run and retry.
+Use the same settings, enabled dedupe and verification, and unchanged inputs.
+If the utility or a verified revision is unavailable, use ordinary runs.
+
+
 ```bash
 revrs --task <id> --round <round> --profile <p> --format compact --fail-on major \
   > /tmp/revrs-<id>-<round>.json 2> /tmp/revrs-<id>-<round>.log
@@ -67,7 +81,12 @@ to quota, not to the change: rerun the same profile with `--only` naming the pro
 no limit (`revrs config` shows each profile's roster and stage runners). Every agent and stage on a
 limited executor then runs on a kept one with its own lenses, so the review keeps its shape, and the
 compact report lists each moved agent in `moved_from` with the runner the profile named. Open the next
-round (`revrs new`), copy the failed round's `input/` into it, and run it.
+round (`revrs new`) and copy the failed round's `input/` into it.
+For a keyed source round, verify the revision again and regenerate the key from the new input.
+Add `--reuse-find <source-round>` alongside `--only` to run only missing finders.
+Keep the combined results independent of earlier verdicts.
+Check `reused_from` before attributing calls or costs.
+If identity checks fail, investigate the change and run a fresh review with the correct scope.
 
 - **Nobody can answer**: you run headless (`claude -p`, CI, a schedule), were told to go on without
   asking, or loop (section 5): rerun at once. Say in one line of the report which executor was out,

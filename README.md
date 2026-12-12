@@ -326,3 +326,42 @@ To inherit future body updates, remove the same-name override after backup.
 Create a differently named profile with the original metadata and `extends: comprehensive` or `extends: final`.
 Leave the body empty and select the new name with `--profile`.
 There is no model-only CLI flag.
+
+## Resume a review after a finder hits a limit
+
+Use this option only with a trusted archive, immutable checkout and fixed review inputs.
+The caller verifies the full target commit, clean worktree, dependencies and base before each run.
+Include both IDs in scope.md.
+Copy any inherited project profile into input/profile.md first.
+Run the caller utility on each round after preparing its input.
+Keep the key outside the task directory.
+
+```sh
+key=$(mktemp)
+python3 tools/review_key.py "$HEAD_SHA" "$input" > "$key" || exit 1
+revrs --task "$task" --round 01 --profile focused --review-key "$key"
+```
+
+If only quota limits degraded finders, create round 02 and copy the identical input tree.
+Set input to the new input directory.
+For example, if Codex hit its limit, use Claude for the remaining work.
+
+```sh
+python3 tools/review_key.py "$HEAD_SHA" "$input" > "$key" || exit 1
+revrs --task "$task" --round 02 --profile focused --review-key "$key" \
+  --reuse-find 01 --only claude
+```
+
+The caller supplies SHA-256 hashes and the revision.
+revrs checks file identities, sizes and change times against the key before and after the run.
+It compares the revision, input hashes, prompt origins, version, settings and work directory with the completed source manifest.
+It checks the find snapshot hash before reuse.
+These checks detect stale keys and accidental changes on local filesystems with reliable change times.
+They cannot authenticate a dishonest caller, a rewritten archive or an unreported checkout change.
+Use a full rerun if any assumption fails.
+
+Keyed rounds omit prior inventory from prompts.
+The report marks reused sources with reused_from and charges their tokens only in the original round.
+The retry checks quotes again and runs normal dedupe and verification on the combined results.
+Use `--verify-floor none` in both rounds to check every severity.
+Without `--reuse-find`, `--only` still reruns all finders.

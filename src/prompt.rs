@@ -22,7 +22,7 @@ const VARIABLES: [&str; 7] = ["SCOPE", "GOAL", "PROFILE", "CONTEXT", "WORKDIR", 
 const PALETTE: [u8; 6] = [6, 5, 2, 3, 4, 1];
 /// Closes the injected prior-round block. It lives beside the composer because the data and the guard
 /// must not be separable: an agent told a prior round flagged something tends to confirm it.
-const HISTORY_GUARD: &str = "Each round holds report.md (rendered) and findings.json (machine shape). Read the rounds you judge relevant.
+const HISTORY_GUARD: &str = "Do not open prior rounds or other reviewers’ files.
 Re-evaluate everything independently. A prior round reporting an issue is not evidence that it is real,
 and a prior round missing one is not evidence that it is absent.";
 

@@ -197,6 +197,8 @@ pub struct SourceStat {
     #[serde(skip_serializing_if = "Usage::is_zero")]
     pub usage: Usage,
     pub raised: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reused_from: String,
     /// The runner the profile named, when `--only` moved this agent off it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub moved_from: String,
@@ -424,7 +426,13 @@ impl Report {
                 } else {
                     "ok"
                 };
-                let moved = if a.moved_from.is_empty() { String::new() } else { format!(", moved from {}", a.moved_from) };
+                let moved = if !a.reused_from.is_empty() {
+                    format!(", reused from {}", a.reused_from)
+                } else if a.moved_from.is_empty() {
+                    String::new()
+                } else {
+                    format!(", moved from {}", a.moved_from)
+                };
                 out.push(format!(
                     "| {} | {} | {} | {} | {} | {} | {}{} |",
                     a.name, a.executor, model, a.effort, a.tokens, a.raised, status, moved
@@ -535,6 +543,11 @@ impl Report {
         // only under --only: which agent ran without its own vendor, and which runner the profile named
         let moved: Map<String, Value> =
             self.sources.agents.iter().filter(|a| !a.moved_from.is_empty()).map(|a| (a.name.clone(), json!(a.moved_from))).collect();
+        let reused: Map<String, Value> =
+            self.sources.agents.iter().filter(|a| !a.reused_from.is_empty()).map(|a| (a.name.clone(), json!(a.reused_from))).collect();
+        if !reused.is_empty() {
+            out["reused_from"] = Value::Object(reused);
+        }
         if !moved.is_empty() {
             out["moved_from"] = Value::Object(moved);
         }

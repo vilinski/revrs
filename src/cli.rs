@@ -33,6 +33,12 @@ pub struct Cli {
     /// executors this run may start; an agent or stage on another moves to a runner of the profile on one of these
     #[arg(long, global = true, value_delimiter = ',')]
     pub only: Vec<String>,
+    /// caller-generated revision and input inventory for a replayable round
+    #[arg(long)]
+    pub review_key: Option<PathBuf>,
+    /// reuse successful finders from a quota-limited round of this task
+    #[arg(long, requires = "review_key", requires = "only")]
+    pub reuse_find: Option<String>,
     /// directory the review subprocesses run in
     #[arg(long, global = true)]
     pub workdir: Option<PathBuf>,

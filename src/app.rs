@@ -68,10 +68,20 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let (profile, stage_moves) = authored.only(&list(&cli.only))?;
     let profile = &profile;
     let roster = set.roster(profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
+    let watched = std::io::stderr().is_terminal();
+    let full = match knobs.get("progress") {
+        "full" => true,
+        "brief" => false,
+        _ => watched,
+    };
+    let key = crate::reuse::identity(cli, &rc, knobs, set, full)?;
+    let reused = crate::reuse::load(cli, &rc, &key)?;
+    let cached = |name: &str| reused.as_ref().and_then(|r| r.sources.agents.iter().find(|a| a.name == name && !a.degraded));
     let moves = roster
         .iter()
-        .filter(|a| !a.moved_from.is_empty())
+        .filter(|a| cached(&a.name).is_none() && !a.moved_from.is_empty())
         .map(|a| format!("agent {}: {} skipped by --only, runs on {}", a.name, a.moved_from, a.runner))
+        .chain(roster.iter().filter_map(|a| cached(&a.name).map(|s| format!("agent {} reused from {}", a.name, s.reused_from))))
         .chain(stage_moves)
         .collect();
     // resolved before this round is claimed, so the round being written is never in its own inventory
@@ -92,13 +102,6 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         arc.write(task::PROFILE_SNAPSHOT_FILE, &body)?;
     }
 
-    let watched = std::io::stderr().is_terminal();
-    // one switch for "a person is watching": the full log, and agents asked to narrate into it
-    let full = match knobs.get("progress") {
-        "full" => true,
-        "brief" => false,
-        _ => watched,
-    };
     let narrate = full;
     let fleet = Fleet::new(
         Opts {
@@ -117,9 +120,10 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         archive: &arc,
         set,
         profile,
+        reused,
         roster: roster.clone(),
         notes: moves,
-        compose: Compose { vars: rc.vars(), history: archive::history(&rc.task_dir, &prior) },
+        compose: Compose { vars: rc.vars(), history: if key.is_some() { String::new() } else { archive::history(&rc.task_dir, &prior) } },
         task: task_name,
         round,
         scope_path: rc.scope.display().to_string(),
@@ -156,7 +160,16 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     // to hold everything else already
     arc.write(task::REPORT_FILE, rep.markdown().as_bytes())?;
     arc.write(task::FINDINGS_FILE, rep.json().as_bytes())?;
-    arc.write(task::MANIFEST_FILE, (serde_json::to_string_pretty(&manifest(&cfg, &rep)).unwrap() + "\n").as_bytes())?;
+    let mut record = manifest(&cfg, &rep);
+    if let Some(identity) = key {
+        if crate::reuse::identity(cli, &rc, knobs, set, full)?.as_ref() != Some(&identity) {
+            return Err("review inputs changed during review".into());
+        }
+        let bytes = std::fs::read(arc.dir().join(task::FOUND_FILE)).map_err(|e| format!("read find snapshot: {e}"))?;
+        record["review_key"] = identity;
+        record["find_sha256"] = json!(crate::reuse::digest(&bytes));
+    }
+    arc.write(task::MANIFEST_FILE, (serde_json::to_string_pretty(&record).unwrap() + "\n").as_bytes())?;
     progress.finish(&rep);
 
     let gate = knobs.get("fail-on");

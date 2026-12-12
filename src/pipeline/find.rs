@@ -30,7 +30,21 @@ pub(super) fn run(ctx: &Ctx<'_>) -> Result<Vec<Source>, String> {
     // collected in roster order however the agents finish, so two runs of one roster do not produce
     // diff-noisy reports
     let out: Vec<Source> = std::thread::scope(|s| {
-        let handles: Vec<_> = roster.iter().enumerate().map(|(i, spec)| s.spawn(move || agent(ctx, spec, i))).collect();
+        let mut next = 0;
+        let handles: Vec<_> = roster
+            .iter()
+            .map(|spec| {
+                let cached = ctx.cfg.reused.as_ref().and_then(|rep| {
+                    let stat = rep.sources.agents.iter().find(|a| a.name == spec.name && !a.degraded)?;
+                    let findings =
+                        rep.findings.iter().filter(|f| f.sources.as_slice() == std::slice::from_ref(&spec.name)).cloned().collect();
+                    Some(Source { spec: spec.clone(), stat: stat.clone(), findings, err: None })
+                });
+                let index = next;
+                next += usize::from(cached.is_none());
+                s.spawn(move || cached.unwrap_or_else(|| agent(ctx, spec, index)))
+            })
+            .collect();
         handles.into_iter().map(|h| h.join().expect("an agent thread does not panic")).collect()
     });
     if out.iter().any(Source::ok) {

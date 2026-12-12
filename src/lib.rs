@@ -10,5 +10,6 @@ pub mod frontmatter;
 pub mod pipeline;
 pub mod progress;
 pub mod prompt;
+mod reuse;
 pub mod task;
 pub mod util;
