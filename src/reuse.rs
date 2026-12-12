@@ -111,6 +111,8 @@ pub fn load(cli: &Cli, rc: &ReviewContext, key: &Option<Value>) -> Result<Option
             if a.reused_from.is_empty() {
                 a.reused_from = name.clone()
             }
+            a.cost = Default::default();
+            a.duration_ms = 0;
             a.tokens = 0;
             a.usage = Default::default();
         }

@@ -65,6 +65,7 @@ pub struct Request<'a> {
 /// whether that degrades the source is the pipeline's call.
 #[derive(Debug, Default, Clone)]
 pub struct RunResult {
+    pub cost: crate::finding::Cost,
     pub structured: Option<String>,
     pub raw: String,
     pub exit_code: i32,

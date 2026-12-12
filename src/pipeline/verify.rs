@@ -11,7 +11,7 @@ use crate::task;
 use crate::util::{de_int, de_str};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The size below which a directory does not earn its own verifier and is merged with the other thin
 /// ones.
@@ -123,8 +123,7 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
             );
             texts.push(text);
         }
-        let tokens = AtomicU64::new(0);
-        let usage = std::sync::Mutex::new(finding::Usage::default());
+        let totals = Mutex::new(StageRun::default());
         judged = std::thread::scope(|s| {
             let handles: Vec<_> = groups
                 .iter()
@@ -133,21 +132,14 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
                 // index is never zero: the leader slot belongs to the find stage
                 .map(|(i, (g, text))| {
                     s.spawn({
-                        let (runner, tokens, usage) = (&runner, &tokens, &usage);
-                        move || judge(ctx, g, text, runner, i + 1, (tokens, usage))
+                        let (runner, totals) = (&runner, &totals);
+                        move || judge(ctx, g, text, runner, i + 1, totals)
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().expect("a verifier thread does not panic")).collect()
         });
-        stage = StageRun {
-            executor: runner.executor,
-            model: runner.model,
-            effort: runner.effort,
-            tokens: tokens.into_inner(),
-            usage: usage.into_inner().unwrap(),
-            ..Default::default()
-        };
+        stage = StageRun { executor: runner.executor, model: runner.model, effort: runner.effort, ..totals.into_inner().unwrap() };
     }
 
     for f in judged.into_iter().flatten().chain(below.into_iter().map(unverified)) {
@@ -163,14 +155,7 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
 
 /// Runs one group. Verification is single-attempt: a verifier that fails leaves its group unverified
 /// rather than being relaunched, says so on the event channel, and never drops the findings it was given.
-fn judge(
-    ctx: &Ctx<'_>,
-    g: &Group,
-    text: &str,
-    runner: &Runner,
-    index: usize,
-    (tokens, usage): (&AtomicU64, &std::sync::Mutex<finding::Usage>),
-) -> Vec<Finding> {
+fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, totals: &Mutex<StageRun>) -> Vec<Finding> {
     let agent = format!("verify {}", g.shown);
     let fail = |err: String| {
         ctx.emit(Event::new(K_DEGRADED, &agent, err));
@@ -192,9 +177,13 @@ fn judge(
     let result = ctx.cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));
     ctx.stagger.release();
     // counted before the result is judged: the run total is what was billed, not what was useful
-    if let Ok(r) = &result {
-        tokens.fetch_add(r.tokens, Ordering::Relaxed);
-        usage.lock().unwrap().add(r.usage);
+    {
+        let mut totals = totals.lock().unwrap();
+        totals.cost.attempt(&result);
+        if let Ok(r) = &result {
+            totals.tokens += r.tokens;
+            totals.usage.add(r.usage);
+        }
     }
     let raw = match result.map(|r| r.structured.unwrap_or_default()) {
         Ok(raw) if !raw.trim().is_empty() => raw,

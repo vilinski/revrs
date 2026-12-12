@@ -181,12 +181,44 @@ impl Usage {
     }
 }
 
+/// A subtotal of provider-reported USD. Missing prices never turn into free calls.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Cost {
+    pub known_usd: Option<f64>,
+    pub unknown: usize,
+}
+impl Cost {
+    pub fn record(&mut self, price: Option<f64>) {
+        if let Some(price) = price.filter(|v| v.is_finite() && *v >= 0.0) {
+            *self.known_usd.get_or_insert(0.0) += price;
+        } else {
+            self.unknown += 1;
+        }
+    }
+    pub fn add(&mut self, other: Self) {
+        if other.known_usd.is_some() {
+            self.record(other.known_usd);
+        }
+        self.unknown += other.unknown;
+    }
+    pub fn attempt(&mut self, result: &Result<crate::exec::RunResult, String>) {
+        let cost = result.as_ref().map(|r| r.cost).unwrap_or_default();
+        if cost.known_usd.is_none() && cost.unknown == 0 {
+            self.unknown += 1;
+        } else {
+            self.add(cost);
+        }
+    }
+}
+
 /// One agent's outcome. `tokens` is what the agent's own CLI reported and is not the same quantity
 /// across executors — never compare one executor's number with another's. `raised` beside
 /// `degraded: false` is the only place a reader learns an agent answered and contributed nothing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourceStat {
+    pub cost: Cost,
+    pub duration_ms: i64,
     pub name: String,
     pub lenses: Vec<String>,
     pub executor: String,
@@ -223,6 +255,7 @@ pub struct SourceStatus {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StageRun {
+    pub cost: Cost,
     pub name: String,
     pub duration_ms: i64,
     pub tokens: u64,
@@ -241,6 +274,7 @@ pub struct StageRun {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Stats {
+    pub cost: Cost,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub duration_ms: i64,
@@ -536,6 +570,7 @@ impl Report {
                 "rejected": self.rejected.len(),
                 "gone": self.gone.len(),
             },
+            "cost":self.stats.cost,
             "tokens": self.stats.tokens,
             "duration_ms": self.stats.duration_ms,
             "archive": archive,

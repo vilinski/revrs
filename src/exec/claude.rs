@@ -153,6 +153,8 @@ fn event(line: &str, res: &mut RunResult, sink: Sink<'_>) {
                 cache_read: n("cache_read_input_tokens"),
                 cache_write: n("cache_creation_input_tokens"),
             };
+            res.cost = Default::default();
+            res.cost.record(ev.get("total_cost_usd").and_then(Value::as_f64));
             res.tokens = res.usage.total();
         }
         _ => {}
@@ -184,6 +186,8 @@ mod tests {
         }
         let out: Value = serde_json::from_str(res.structured.as_deref().expect("the result event carries the answer")).unwrap();
         assert!(out["findings"].is_array());
+        assert_eq!(res.cost.known_usd, Some(0.5172575));
+        assert_eq!(res.tokens, 119130);
         assert!(res.tokens > 0);
         assert!(res.actual_model.starts_with("claude-"), "{}", res.actual_model);
         let ev = events.lock().unwrap();

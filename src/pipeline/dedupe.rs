@@ -89,6 +89,7 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
         };
         let result = cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(NAME, false, kind, t));
         // a failed attempt still spent what it spent
+        stage_run.cost.attempt(&result);
         if let Ok(r) = &result {
             stage_run.tokens += r.tokens;
             stage_run.usage.add(r.usage);

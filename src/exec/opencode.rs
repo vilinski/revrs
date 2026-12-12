@@ -172,6 +172,7 @@ impl Stream {
                 sink(EvKind::Info, clamp(&text));
             }
             "step_finish" => {
+                self.res.cost.record(ev.pointer("/part/cost").and_then(Value::as_f64));
                 // each step reports its own usage and v2 sends no total, so the run is the sum
                 let n = |p: &str| ev.pointer(&format!("/part/tokens/{p}")).and_then(Value::as_u64).unwrap_or(0);
                 // reasoning is output the model wrote, so it is counted there
@@ -310,6 +311,15 @@ mod tests {
             res.structured.as_deref().expect("the final step carries the answer"),
             crate::finding::Stage::Find
         ));
+        let recorded: f64 = lines
+            .iter()
+            .filter_map(|line| {
+                let ev: Value = serde_json::from_str(line).unwrap();
+                ev.pointer("/part/cost").and_then(Value::as_f64)
+            })
+            .sum();
+        assert_eq!(res.cost.known_usd, Some(recorded));
+        assert_eq!(res.cost.unknown, 0);
         assert!(res.tokens > 0);
         assert!(res.actual_model.is_empty());
         assert!(ev.iter().any(|(k, _)| *k == EvKind::Progress));

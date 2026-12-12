@@ -3,7 +3,7 @@
 
 use crate::task;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -237,6 +237,49 @@ fn dir_size(dir: &Path) -> u64 {
         .sum()
 }
 
+fn total_usd(manifest: &Value) -> Option<f64> {
+    let cost = manifest.get("cost")?;
+    if cost["unknown"] != 0 {
+        return None;
+    }
+    cost["known_usd"].as_f64()
+}
+
+fn spending_delta(previous: &Value, current: &Value) -> Value {
+    let delta = |key: &str| current[key].as_i64()?.checked_sub(previous[key].as_i64()?);
+    json!({
+        "duration_ms":delta("duration_ms"),
+        "tokens":delta("tokens"),
+        "usd":total_usd(current).zip(total_usd(previous)).map(|(a,b)|a-b)
+    })
+}
+
+fn comparison(previous: &Value, current: &Value) -> Value {
+    let mut changes = spending_delta(previous, current);
+    changes["round"] = previous["round"].clone();
+    for path in ["/kept", "/quality/confirmed", "/quality/refined", "/quality/unverified", "/flow/rejected", "/missing_agents"] {
+        let delta = current
+            .pointer(path)
+            .and_then(Value::as_i64)
+            .zip(previous.pointer(path).and_then(Value::as_i64))
+            .and_then(|(a, b)| a.checked_sub(b));
+        changes[path.rsplit('/').next().unwrap()] = json!(delta);
+    }
+    for key in ["agents", "stages"] {
+        if let (Some(old), Some(new)) = (previous[key].as_array(), current[key].as_array()) {
+            let mut rows = serde_json::Map::new();
+            for entry in new {
+                let Some(name) = entry["name"].as_str() else { continue };
+                if let Some(before) = old.iter().find(|row| row["name"] == name) {
+                    rows.insert(name.to_string(), spending_delta(before, entry));
+                }
+            }
+            changes[key] = Value::Object(rows);
+        }
+    }
+    changes
+}
+
 /// Arithmetic over the archive: per task and round, what each agent and stage spent and what survived
 /// each stage. Survivors come from the per-stage snapshots, never from the `--min-confidence`-filtered
 /// `findings.json`. A round whose artifacts will not decode is named in `skipped` rather than dropped
@@ -255,7 +298,8 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
         }
         let dir = root.join(&id);
         let mut rounds = Vec::new();
-        for name in task::rounds(&dir)? {
+        for prior in prior_rounds(&dir)? {
+            let name = prior.name;
             let rd = dir.join(&name);
             let Some(manifest) = read(rd.join(task::MANIFEST_FILE)) else {
                 skipped.push(format!("{id}/{name}: manifest does not decode"));
@@ -264,9 +308,12 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
             let (found, synth, verified) =
                 (read(rd.join(task::FOUND_FILE)), read(rd.join(task::DEDUPED_FILE)), read(rd.join(task::VERIFIED_FILE)));
             let retries = fs::read_to_string(rd.join(task::EVENTS_FILE))
-                .map(|s| s.lines().filter(|l| l.contains("\"kind\":\"agent_retried\"")).count())
-                .unwrap_or(0);
+                .ok()
+                .map(|s| s.lines().filter(|l| l.contains("\"kind\":\"agent_retried\"")).count());
             for a in manifest.get("agents").and_then(Value::as_array).into_iter().flatten() {
+                if a.get("reused_from").is_some() {
+                    continue;
+                }
                 let name = a.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
                 let slot = agents.entry(name).or_insert_with(|| serde_json::json!({"rounds":0,"tokens":0,"raised":0,"degraded":0}));
                 for (key, add) in [
@@ -278,19 +325,40 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
                     slot[key] = (slot[key].as_i64().unwrap_or(0) + add).into();
                 }
             }
-            // the number that says what a review cost for what it kept; null when nothing survived
-            let kept = verified
+            // A missing expected stage means unknown. Do not silently substitute an earlier stage.
+            let disabled = |name: &str| manifest.pointer(name).and_then(Value::as_bool) == Some(true);
+            let final_stage = if !disabled("/options/no_verify") {
+                verified.as_ref()
+            } else if !disabled("/options/no_dedupe") {
+                synth.as_ref()
+            } else {
+                found.as_ref()
+            };
+            let rows = final_stage.and_then(|v| v.get("findings")).and_then(Value::as_array);
+            let kept = rows.map(|fs| fs.iter().filter(|f| !matches!(f["kind"].as_str(), Some("question" | "pre_existing"))).count());
+            let verdict = |kind: &str| rows.map(|fs| fs.iter().filter(|f| f["verdict"] == kind).count());
+            let unverified = if disabled("/options/no_verify") { kept } else { verdict("unverified") };
+            let usd = total_usd(&manifest);
+            let price = usd.zip(kept.filter(|n| *n > 0)).map(|(t, n)| t / n as f64);
+            let missing = manifest["degraded"].as_array().map(Vec::len);
+            let recurring = prior
+                .report
                 .as_ref()
-                .or(synth.as_ref())
-                .or(found.as_ref())
-                .and_then(|v| v.get("findings"))
-                .and_then(Value::as_array)
-                .map(Vec::len);
+                .and_then(|r| r["findings"].as_array())
+                .map(|fs| fs.iter().filter(|f| f["status"] == "recurring").count());
             let per_kept = match (manifest.get("tokens").and_then(Value::as_u64), kept) {
                 (Some(t), Some(n)) if n > 0 => Value::from(t / n as u64),
                 _ => Value::Null,
             };
-            rounds.push(serde_json::json!({
+            let mut row = json!({
+                "agents":manifest.get("agents"),
+                "cost":manifest.get("cost"),
+                "total_usd":usd,
+                "usd_per_kept_finding":price,
+                "kept":kept,
+                "quality":{"confirmed":verdict("confirmed"),"refined":verdict("refined"),"unverified":unverified,
+                    "recurring_in_report":recurring,"gone_from_report":prior.report.as_ref().map(|r|r["gone"].as_array().map_or(0,Vec::len))},
+                "missing_agents":missing,
                 "round": name,
                 "profile": manifest.get("profile"),
                 "duration_ms": manifest.get("duration_ms"),
@@ -306,7 +374,11 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
                     "rejected": count(&verified, "rejected"),
                     "immaterial": count(&verified, "immaterial"),
                 },
-            }));
+            });
+            if let Some(previous) = rounds.last() {
+                row["change_from_previous"] = comparison(previous, &row);
+            }
+            rounds.push(row);
         }
         tasks.push(serde_json::json!({"id": id, "rounds": rounds}));
     }

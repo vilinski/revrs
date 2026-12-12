@@ -42,7 +42,14 @@ pub(super) fn run(ctx: &Ctx<'_>) -> Result<Vec<Source>, String> {
                 });
                 let index = next;
                 next += usize::from(cached.is_none());
-                s.spawn(move || cached.unwrap_or_else(|| agent(ctx, spec, index)))
+                s.spawn(move || {
+                    cached.unwrap_or_else(|| {
+                        let started = std::time::Instant::now();
+                        let mut source = agent(ctx, spec, index);
+                        source.stat.duration_ms = super::ms(started);
+                        source
+                    })
+                })
             })
             .collect();
         handles.into_iter().map(|h| h.join().expect("an agent thread does not panic")).collect()
@@ -108,6 +115,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             // back for the remainder of the stagger delay would be waiting on a process that is gone
             ctx.stagger.leader_started();
         }
+        src.stat.cost.attempt(&result);
         if let Ok(r) = &result {
             src.stat.tokens += r.tokens;
             src.stat.usage.add(r.usage);
@@ -281,6 +289,7 @@ pub(super) fn report(sources: &[Source]) -> Report {
         stat.raised = s.findings.len();
         stat.degraded = !s.ok();
         stat.reason = s.err.clone().unwrap_or_default();
+        rep.stats.cost.add(stat.cost);
         rep.stats.tokens += stat.tokens;
         if stat.degraded {
             rep.sources.degraded.push(s.spec.name.clone());

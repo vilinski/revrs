@@ -201,6 +201,7 @@ fn manifest(cfg: &pipeline::Config<'_>, rep: &Report) -> Value {
         "finished_at": rep.stats.finished_at,
         "duration_ms": rep.stats.duration_ms,
         "tokens": rep.stats.tokens,
+        "cost":rep.stats.cost,
         "agents": rep.sources.agents,
         "degraded": rep.sources.degraded,
         "warnings": rep.warnings,

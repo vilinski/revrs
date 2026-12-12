@@ -365,3 +365,39 @@ The report marks reused sources with reused_from and charges their tokens only i
 The retry checks quotes again and runs normal dedupe and verification on the combined results.
 Use `--verify-floor none` in both rounds to check every severity.
 Without `--reuse-find`, `--only` still reruns all finders.
+
+## Compare rounds offline
+
+```sh
+revrs stats --task "$task" | jq '.tasks[].rounds[]'
+```
+
+Each row lists agent and stage tokens, time and cost.
+Agent duration includes the wait for a slot and retries.
+Parallel durations overlap.
+The cost object sums Claude result totals and OpenCode step prices in USD.
+It counts missing prices in unknown.
+Treat known_usd as a subtotal when unknown is positive.
+A missing provider price or historical cost record leaves total_usd and usd_per_kept_finding null.
+An empty result also leaves the unit price null.
+Provider reports can differ from invoices.
+The kept count precedes confidence filtering and includes unverified findings.
+Check quality, rejected findings, missing agents and verification settings before comparing prices.
+
+The change_from_previous object subtracts the preceding round in time order.
+Agent and stage comparisons match names.
+Check for model, scope and executor changes before interpreting differences.
+A missing finding can reflect a changed scope or a missed defect.
+Counts alone cannot establish recall.
+
+Run the regression checks without provider calls after fetching build dependencies.
+
+```sh
+cargo test --locked --offline
+python3 tests/export_review.py
+```
+
+Recorded CLI streams check provider usage and prices, including a quota refusal.
+Local stand-ins exercise a missed unlock, duplicate evidence, a false quote, a question and a failed merge.
+The tests check the expected verdicts, attribution, missing agents, retry call count and accounting.
+These scenarios test the pipeline. They do not measure live model quality or savings.

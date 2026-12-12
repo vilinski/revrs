@@ -138,6 +138,14 @@ fn two_rounds_merge_verify_and_compare() {
     assert_eq!(cat["paths"]["tasks"][0]["rounds"], serde_json::json!(["01", "02"]));
     assert_eq!(cat["profiles"].as_array().unwrap().len(), 6);
     let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    let round = &stats["tasks"][0]["rounds"][1];
+    assert_eq!(round["quality"]["confirmed"], 1);
+    assert_eq!(round["quality"]["recurring_in_report"], 1);
+    assert_eq!(round["change_from_previous"]["kept"], 0);
+    assert_eq!(round["change_from_previous"]["agents"]["bugs"]["tokens"], 0);
+    assert_eq!(round["change_from_previous"]["stages"]["find"]["tokens"], 0);
+    assert_eq!(round["cost"]["unknown"], 4);
+    assert!(round["total_usd"].is_null() && round["usd_per_kept_finding"].is_null());
     assert_eq!(
         stats["tasks"][0]["rounds"][0]["flow"],
         serde_json::json!({"found": 4, "deduped": 2, "verified": 1, "rejected": 1, "immaterial": 0})
@@ -371,7 +379,28 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
     assert_eq!(rep["findings"][0]["sources"], serde_json::json!(["bugs", "adversarial"]));
     assert_eq!(rep["findings"][0]["verdict"], "confirmed");
     assert_eq!(b.calls().len(), before + 3);
+    assert_eq!(rep["stats"]["cost"]["unknown"], 3);
+    let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    assert_eq!(stats["agents"]["bugs"]["rounds"], 1);
+    assert_eq!(stats["tasks"][0]["rounds"][1]["change_from_previous"]["missing_agents"], -1);
     assert!(!b.artifact("05/prompts/agents/adversarial.md").contains("Prior rounds"));
     std::fs::write(b.root.join("repo/.revrs/tasks/pr-1/01/stages/1-found.json"), "{}").unwrap();
     assert_eq!(keyed("06", "a", &retry, false).status.code(), Some(2));
+}
+
+#[test]
+fn recorded_usage_limit_keeps_known_spend_separate_from_unknown_costs() {
+    let b = Bench::new("costs");
+    let (_, report, _) = b.review("01", &[], &[("FAKE_CLAUDE_LIMIT", "1")]);
+    let recorded: Value = serde_json::from_str(include_str!("fixtures/claude-limit.jsonl").lines().last().unwrap()).unwrap();
+    let cost = &report["sources"]["agents"][0]["cost"];
+    assert_eq!(cost["known_usd"], recorded["total_cost_usd"]);
+    assert_eq!(cost["unknown"], 0);
+    let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    let row = &stats["tasks"][0]["rounds"][0];
+    assert!(row["cost"]["known_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(row["cost"]["unknown"], 1);
+    assert!(row["total_usd"].is_null());
+    assert!(row["usd_per_kept_finding"].is_null());
+    assert!(row["quality"]["unverified"].as_u64().unwrap() > 0);
 }
