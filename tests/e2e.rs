@@ -408,3 +408,22 @@ fn recorded_usage_limit_keeps_known_spend_separate_from_unknown_costs() {
     assert!(row["usd_per_kept_finding"].is_null());
     assert!(row["quality"]["unverified"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn historical_find_replay_preserves_all_sites_and_unit_cost() {
+    let b = Bench::new("historical");
+    let (exit, report, err) = b.review("01", &["--lenses", "bugs", "--no-verify"], &[("FAKE_CLAUDE_REPLAY", "1")]);
+    assert_eq!(exit, 1, "{err}");
+    // These are the recorded sites, not a judgment about whether each claim is valid.
+    let mut sites: Vec<_> =
+        report["findings"].as_array().unwrap().iter().map(|f| (f["line"].as_i64().unwrap(), f["severity"].as_str().unwrap())).collect();
+    sites.sort();
+    assert_eq!(sites, [(16, "major"), (20, "major"), (21, "major"), (22, "minor"), (25, "critical"), (26, "critical")]);
+    let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    let row = &stats["tasks"][0]["rounds"][0];
+    assert_eq!(row["quality"]["unverified"], 6);
+    assert_eq!(row["tokens"], 119130);
+    assert_eq!(row["total_usd"], 0.5172575);
+    assert_eq!(row["usd_per_kept_finding"], 0.5172575 / 6.0);
+    assert_eq!(row["stages"][0]["cost"], row["cost"]);
+}
