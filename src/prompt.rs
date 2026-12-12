@@ -440,7 +440,16 @@ impl Compose {
     /// variable of this prompt.
     pub fn render(&self, body: &str) -> Result<String, String> {
         let mut out = String::with_capacity(body.len());
-        let mut rest = body;
+        // Optional path bullets stand alone. Keep inline substitutions in custom templates compatible.
+        let filtered = body
+            .split_inclusive('\n')
+            .filter(|line| {
+                !["PROFILE", "GOAL", "CONTEXT"].iter().any(|key| {
+                    line.starts_with(&format!("- `{{{{{key}}}}}` ")) && self.vars.get(*key).is_some_and(|v| v == crate::cli::NONE_PROVIDED)
+                })
+            })
+            .collect::<String>();
+        let mut rest = filtered.as_str();
         while let Some(i) = rest.find("{{") {
             out.push_str(&rest[..i]);
             let after = &rest[i + 2..];

@@ -313,3 +313,15 @@ fn init_materializes_the_tree_once() {
     let bugs = cat["lenses"].as_array().unwrap().iter().find(|l| l["name"] == "bugs").unwrap();
     assert_eq!(bugs["description"], "local");
 }
+
+#[test]
+fn prompts_skip_absent_inputs_and_keep_the_review_contract() {
+    let b = Bench::new("paths");
+    b.review("01", &[], &[]);
+    let prompt = b.artifact("01/prompts/agents/adversarial.md");
+    assert!(!prompt.contains("none provided"));
+    for term in ["change map", "callers", "disproves", "evidence", "pinned revisions", "scope.md"] {
+        assert!(prompt.contains(term), "{term}");
+    }
+    assert_eq!(prompt.matches("## Severity bar").count(), 1);
+}

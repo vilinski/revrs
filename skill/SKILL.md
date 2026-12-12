@@ -25,10 +25,16 @@ paths=$(revrs new --task <id> --round <round>)
 scope=$(jq -r .scope <<<"$paths"); goal=$(jq -r .goal <<<"$paths")
 ```
 
-Write `$scope`: what is under review and the exact command that produces the diff (pin commits with
-`git rev-parse`, e.g. `git diff <base-sha>...<head-sha>`), plus anything explicitly out of scope.
-Optionally write `$goal` (what the change is for) and files under `$(jq -r .context <<<"$paths")`.
-Do not paste earlier findings into the scope — revrs injects prior rounds itself.
+The caller resolves both commit IDs and checks the target against HEAD and the working tree.
+For a three-dot comparison, pin the merge base as the first endpoint.
+If HEAD differs or local edits exist, use a clean checkout of the target or an isolated snapshot.
+Run checks there and set `--workdir` there so quote checks see the same files.
+Write both IDs, a path and size map command, and per-path diff commands in `$scope`.
+State separately which paths reviewers may read, where they may report findings and what models may receive.
+Restrict every command, including searches, to approved paths.
+Screen scope, goal, profile, context, prompt overrides and history for disclosure before running.
+Never include earlier findings.
+If a strict limit applies, use isolation. Stop if you cannot enforce it.
 
 Run the project's tests and linter before the round and make sure they pass: every reviewer is told
 they did, and is told not to report what a compiler or linter would catch.
@@ -42,8 +48,9 @@ echo "exit=$?"
 ```
 
 A review takes minutes; run it in the background if your harness allows and read the log only if it
-fails. Pick the profile from `git diff --shortstat` and the paths touched, since revrs never looks at
-the diff itself: `focused` for a small change (a file or two, tens of lines), `comprehensive` for a
+fails. Only the caller selects the profile. Consider risk before size.
+Use comprehensive for sensitive changes even in a small diff.
+For routine changes use `focused` for a small change (a file or two, tens of lines), `comprehensive` for a
 first pass over anything larger, `final` to confirm fixes (major and above only, with a lens that checks each fix against its defect). When the change sits
 in one area the default roster covers thinly, pass `--lenses` with the lenses from `revrs config` that
 match what was touched — one agent, no cross-source boost, a fraction of the cost. Exit `0` clean at the gate, `1` findings, `2` tool error, `3` nothing at the gate but a reviewer degraded (partial) — read

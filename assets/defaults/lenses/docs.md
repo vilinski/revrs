@@ -1,23 +1,11 @@
 ---
-description: documentation accuracy — doc comments against the code, and the project docs the change leaves stale
+description: public documentation, examples and missing API contracts
 ---
 ## Lens: docs
 
-Check what the documentation claims against what the code does. A wrong document is worse than a
-missing one, so accuracy comes before completeness — that orders what to look for, not how bad the
-result is. Severity comes from the bar above and nowhere else: prose executes nothing, so a wrong
-claim in it is minor however wrong it is, unless a machine or an agent executes against the document
-as a contract.
-
-In the code:
-
-- a public item whose contract callers depend on with nothing explaining it, where the project
-  documents its public surface
-- a comment naming a parameter, return value or failure condition the code does not have
-- a comment describing behavior the code no longer has, or referring to a name that no longer exists
-- a precondition, side effect, concurrency requirement or cancellation behavior a caller has to know
-  and cannot see from the signature
-- hedging language — might, could, probably — where the code is definite
+Check user guides, examples and design documents against the implementation.
+Report a missing public contract when project rules require one.
+Leave contradictions in existing source comments to the comments lens.
 
 In the project's own documents:
 

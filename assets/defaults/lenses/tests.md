@@ -3,7 +3,7 @@ description: tests — whether they exist where a defect can hide, actually exer
 ---
 ## Lens: tests
 
-Review the tests, not the production code behind them. Read a neighbouring test file first, so what you
+Review the tests, not the production code behind them. Read an allowed neighbouring test file if available, so what you
 call a convention is this project's convention rather than your own.
 
 A missing test is a finding only when you can name the defect it would catch. "This has no test" is not
@@ -27,5 +27,4 @@ Look for:
 - one uncovered path that is reachable in real use, fails in a way someone notices, and whose symptom
   you can state. Never an inventory of uncovered branches
 
-When a test is genuinely missing, report it once, naming the defect and where the test belongs — not
-one finding per uncovered function.
+Report each missing test once and name where it belongs.
