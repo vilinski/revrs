@@ -402,7 +402,13 @@ fn launch(cfg: &Config<'_>) -> Launch {
         out.stages.push(r);
     }
     for spec in &cfg.roster {
-        out.agents.push(LaunchAgent { name: spec.name.clone(), runner: spec.runner.to_string(), lenses: spec.lenses.clone() });
+        let runner = cfg
+            .reused
+            .as_ref()
+            .and_then(|rep| rep.sources.agents.iter().find(|a| a.name == spec.name && !a.degraded))
+            .map(|stat| format!("reused from {}", stat.reused_from))
+            .unwrap_or_else(|| spec.runner.to_string());
+        out.agents.push(LaunchAgent { name: spec.name.clone(), runner, lenses: spec.lenses.clone() });
         for lens in &spec.lenses {
             let r = row(lens, format!("lenses/{lens}.md"));
             if r.layer != "embedded" && !out.lenses.iter().any(|l| &l.name == lens) {

@@ -66,7 +66,9 @@ pub fn identity(cli: &Cli, rc: &ReviewContext, knobs: &Knobs, set: &Set, narrate
         return Err("stale or invalid review key".into());
     }
     let hashes: BTreeMap<_, _> = key.files.into_iter().map(|(name, e)| (name, e.sha256)).collect();
+    let binaries: BTreeMap<_, _> = crate::prompt::EXECUTORS.into_iter().map(|name| (name, crate::exec::proc::binary(name))).collect();
     Ok(Some(json!({
+        "executors":binaries,
         "revision":key.revision,"inputs":hashes,"version":env!("CARGO_PKG_VERSION"),
         "workdir":rc.workdir,"has_context":rc.context.is_some(),"prompts":set.provenance(),"knobs":knobs.report(),
         "lenses":cli.lenses,"narrate":narrate,"preserve_api_key":cli.preserve_api_key,

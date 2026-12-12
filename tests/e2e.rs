@@ -354,6 +354,9 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
         std::fs::write(&key, out.stdout).unwrap();
         let mut args = vec!["--task", "pr-1", "--round", run, "--profile", "focused", "--review-key", key.to_str().unwrap()];
         args.extend(extra);
+        if run == "changed-runner" {
+            return b.cmd(&args, &[("REVRS_CODEX_BIN", "unused-new-runner")]);
+        }
         b.cmd(&args, &[("FAKE_CODEX_FAIL", "1")])
     };
     let first = keyed("01", "a", &[], false);
@@ -361,6 +364,7 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
     let before = b.calls().len();
     let retry = ["--only", "claude", "--reuse-find", "01"];
     for out in [
+        keyed("changed-runner", "a", &retry, false),
         keyed("02", "b", &retry, false),
         keyed("03", "a", &retry, true),
         keyed("04", "a", &[&retry[..], &["--max-parallel", "1"]].concat(), false),
