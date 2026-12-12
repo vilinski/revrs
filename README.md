@@ -253,3 +253,76 @@ findings after every stage, an event log and a manifest with per-agent and per-s
 [skill/SKILL.md](skill/SKILL.md) is the caller skill for coding agents; [Install](#the-skill-for-claude-code-and-codex) tells how to get it.
 
 MIT.
+
+## Restrict the material for a review
+
+The caller defines three limits in scope.md.
+List what the reviewers may read, what they may report and what the provider may receive.
+Every file a model can read can reach its provider.
+Use the intersection of read and disclosure permissions for the export.
+Check the contents of both revisions for secrets and unrelated data.
+
+Run this caller utility from the checkout with full commit IDs.
+Use the merge base as BASE for a three-dot comparison.
+Choose a trusted directory outside the checkout.
+
+```sh
+bundle=$(python3 tools/export_review.py "$BASE" "$HEAD_SHA" \
+  "$TMPDIR" crates defaults README.md) || exit 1
+```
+
+The utility exports raw regular blobs from each commit and a change map.
+It uses literal repository paths and rejects links, submodules, unsafe names and unmatched requests.
+It omits Git history, local edits, filters, executable permissions and files outside the list.
+It records Git modes in the map.
+A rename across the boundary appears as an addition or deletion.
+Check the map and narrow the reporting scope as necessary.
+
+For strict limits, transfer only this bundle to an isolated worker with a clean home and approved provider access.
+Mount both trees read-only.
+Start revrs in an empty directory with fresh configuration and a fresh task store.
+Copy only scope.md into the new round input and set `--workdir` to the exported head directory.
+Keep the source repository, other tasks, host credentials, inherited Git variables and unrelated mounts out of the worker.
+Disable automatic tool integrations and prevent reviewers from reading each other's output.
+If the worker cannot enforce the requested limits, stop before launching models.
+The export limits the data you transfer.
+Neither a working directory nor a prompt confines a process.
+
+## Refresh a profile after an upgrade
+
+A project or user file replaces the entire embedded file with that name.
+A copy that changes only Opus to Sonnet also freezes the prompt.
+Ordinary `revrs init` copies the winning overrides and leaves existing profiles intact.
+To compare with the installed defaults, run this in a subshell with a fresh directory.
+Set old to the actual winning profile.
+Repeat for final.md as necessary.
+
+```sh
+(
+  set -eu
+  old="$HOME/.config/revrs/profiles/comprehensive.md"
+  scratch=$(mktemp -d)
+  cd "$scratch"
+  revrs init --config-dir "$scratch/empty" >/dev/null
+  python3 - "$old" ".revrs/profiles/${old##*/}" <<'PY'
+from pathlib import Path
+import sys
+def split(path):
+    header, sep, body = Path(path).read_bytes().partition(b"\n---\n")
+    if not header.startswith(b"---\n") or not sep or not body.strip():
+        raise ValueError("expected a profile with a body and LF endings")
+    return header + sep, body
+with open("candidate.md", "xb") as out:
+    out.write(split(sys.argv[1])[0] + split(sys.argv[2])[1])
+PY
+  echo "$scratch/candidate.md"
+  diff -u "$old" candidate.md
+)
+```
+
+The candidate retains all original metadata, including models and agents.
+Review the diff, back up the original and install the candidate only if the changes fit.
+To inherit future body updates, remove the same-name override after backup.
+Create a differently named profile with the original metadata and `extends: comprehensive` or `extends: final`.
+Leave the body empty and select the new name with `--profile`.
+There is no model-only CLI flag.

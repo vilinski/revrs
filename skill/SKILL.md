@@ -135,3 +135,13 @@ One exception, only when you do not loop:
 when every fix since the last round changes only the lines its finding names, and each comes with a
 test that failed before the fix and passes now, you may stop without a confirming round. Name each
 such fix and its test in the report, and say that nobody reviewed the fix again.
+
+## Restricted reviews
+
+Use the caller utility `tools/export_review.py` from the revrs checkout as described in the README.
+Export only literal paths approved for both reading and disclosure from both pinned commits.
+Inspect the exported contents and map before transfer.
+Run the review in a clean isolated worker with only the approved bundle, tools and provider access.
+Use the exported head as `--workdir` and copy the generated scope into a fresh task.
+Exclude source Git data, inherited profiles, unrelated archives, local configuration and secrets.
+If isolation or disclosure checks fail, stop. A prompt and a working directory cannot enforce access limits.
