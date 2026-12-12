@@ -99,7 +99,8 @@ Until that reset time, run every new round with the same `--only`, asked or not 
 letting the limited executor fail again. When the reason gives no reset time, keep `--only` for the rest
 of this session. A later session finds the limit in the task's newest round that started the limited
 executor, not simply the last round: in that round's `findings.json`, `sources.agents[]` carries
-`degraded`, `executor` and `reason`, and an agent with `moved_from` ran under `--only` and did not start it.
+`degraded`, `executor` and `reason`, and an agent with `moved_from` ran under `--only` and did not start the original executor.
+Skip entries with `reused_from` when you check which executors ran.
 
 When the limited executors are the only ones the profile has, `--only` has nothing to move to and exits
 `2`: report the limit and its reset time.
@@ -107,7 +108,7 @@ When the limited executors are the only ones the profile has, `--only` has nothi
 One JSON line. `findings` are ordered gating-first, then by file, so edits batch per file.
 
 - `sev`, `conf`, `loc`, `title`, `body`, `fix` — what is wrong and the smallest change.
-- `evidence` — the quoted source text. Grep for it to find the site and every other occurrence.
+- `evidence` — the quoted source text. Search approved paths at the target revision for every occurrence.
 - `also` — other places the same defect shows; fix them in the same change.
 - `status` — `recurring` means the previous round reported it too: the last fix did not land.
 - `verdict` other than confirmed is spelled out; `unverified` means not checked, not cleared.
