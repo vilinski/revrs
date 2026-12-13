@@ -42,6 +42,11 @@ fn print_json(v: &impl serde::Serialize) -> Result<i32, String> {
 
 /// Runs one invocation: a subcommand, or a review.
 fn dispatch(cli: &Cli) -> Result<i32, String> {
+    if let Some(Cmd::Offline { image }) = &cli.cmd {
+        let findings = crate::offline::run(image)?;
+        print_json(&json!({"findings": findings}))?;
+        return Ok(i32::from(!findings.is_empty()));
+    }
     let knobs = Knobs::resolve(cli)?;
     let tasks_dir = Path::new(knobs.get("tasks-dir"));
     let load = || Set::load(knobs.project_dir.as_deref(), Some(&knobs.user_dir)).map_err(|e| format!("load prompts: {e}"));
@@ -55,6 +60,7 @@ fn dispatch(cli: &Cli) -> Result<i32, String> {
         }
         Some(Cmd::Stats) => return print_json(&archive::stats(tasks_dir, cli.task.as_deref())?),
         Some(Cmd::Cleanup) => return print_json(&archive::cleanup(tasks_dir, cli.task.as_deref().ok_or("--task is required")?)?),
+        Some(Cmd::Offline { .. }) => unreachable!(),
         None => {}
     }
     review(cli, &knobs, &load()?)

@@ -97,8 +97,14 @@ pub struct Cli {
     pub config_dir: Option<PathBuf>,
 }
 
-#[derive(Subcommand, Debug, Clone, Copy, PartialEq)]
+#[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum Cmd {
+    /// review an approved patch from stdin with a local offline reviewer
+    Offline {
+        /// full local Docker image ID (sha256 followed by a colon and 64 hex digits)
+        #[arg(long)]
+        image: String,
+    },
     /// print the resolved configuration as JSON
     Config,
     /// create a task round and print the paths its context goes in

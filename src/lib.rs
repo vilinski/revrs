@@ -7,6 +7,7 @@ pub mod cli;
 pub mod exec;
 pub mod finding;
 pub mod frontmatter;
+mod offline;
 pub mod pipeline;
 pub mod progress;
 pub mod prompt;

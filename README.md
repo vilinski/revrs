@@ -304,6 +304,53 @@ If the worker cannot enforce the requested limits, stop before launching models.
 The export limits the data you transfer.
 Neither a working directory nor a prompt confines a process.
 
+### Run a local reviewer without network access
+
+Use `revrs offline` for one approved text patch.
+Prepare and inspect the patch yourself.
+Include only material the reviewer may receive.
+Use the full local Docker image ID from a trusted build.
+
+```sh
+revrs offline --image "$REVIEWER_ID" < approved.diff
+```
+
+The ID starts with `sha256:` and has 64 lowercase hex digits after the colon.
+Tags and remote references do not select an image.
+The command uses the local Docker socket at /var/run/docker.sock and never pulls an image.
+It skips project settings, model CLIs, history, archives and quote checks.
+It does not change the isolation of Claude, Codex or any ordinary review.
+
+Build a Linux image with an executable /reviewer and all its dependencies, including any local model weights.
+Use a CPU model that fits in 8 GiB with at most 128 processes and threads.
+Include /bin/sh and the BusyBox utilities in [the startup checks](assets/offline.sh).
+Declare no volumes and no environment settings except PATH.
+Use a trusted reviewer that treats stdin as data and never executes patch text or tool calls.
+Keep secrets out of all layers, metadata and weights.
+An image ID identifies bytes but cannot certify their contents.
+Trust the local Docker installation, daemon, kernel and inspected image, including its startup utilities.
+
+The container runs as UID and GID 65534 with a read-only root, no capabilities, no external network and no host directory mounts.
+Docker still provides system files, virtual filesystems and loopback.
+The startup script checks mounts, network interfaces, privileges and write access before starting /reviewer.
+The reviewer gets a fixed PATH and HOME.
+It reads the patch through EOF and has 600 seconds to exit with status 0.
+Write one JSON array to stdout, with one-based patch line numbers and nonempty descriptions.
+Use an empty array for a clean patch.
+
+```json
+[{"patch_line":5,"description":"Missing input can panic."}]
+```
+
+revrs prints the array under `findings` and exits with 0 for no findings or 1 for findings.
+It discards the reviewer's stderr.
+Treat the report as untrusted text that can contain parts of the patch.
+A failed check, unavailable runtime, reviewer error, invalid response or output above 4 MiB gives exit 2 without a report.
+There is no fallback to a host reviewer.
+
+Run `cargo build` and `python3 tests/offline.py` with the Alpine image named in the test available locally.
+The test builds temporary reviewer images and removes them after the run.
+
 ## Refresh a profile after an upgrade
 
 A project or user file replaces the entire embedded file with that name.
