@@ -26,6 +26,9 @@ scope=$(jq -r .scope <<<"$paths"); goal=$(jq -r .goal <<<"$paths")
 ```
 
 Choose the scope that matches the request.
+In scope.md, resolve each relative path from the reviewer's `--workdir`.
+For a standalone patch, give its full path as the reviewer sees it.
+The round's input directory holds instructions and can differ from the patch directory.
 For uncommitted changes, review the requested staged, unstaged and untracked files in the actual worktree.
 Use the worktree for quote checks and keep the changes intact.
 For a proposal, name the document and the relevant code.
