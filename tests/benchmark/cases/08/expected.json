@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "Changing the executor override for the same revision still selects the old snapshot.",
+  "source": "Reduced regression based on 80078c6"
+}

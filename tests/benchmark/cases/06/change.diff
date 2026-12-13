@@ -1,0 +1,8 @@
+--- a/src/logic.rs
++++ b/src/logic.rs
+@@ -1,3 +1,4 @@
+ fn percent(read: u64, accounted: u64, total: u64) -> u64 {
+-    read * 100 / total
++    let offset = if accounted == total { total / 2 } else { 0 };
++    (read * 100 + offset) / total
+ }

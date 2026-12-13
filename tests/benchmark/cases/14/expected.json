@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "A degraded agent shows the runner even when the old record has an origin.",
+  "source": "Synthetic control based on 80078c6"
+}

@@ -1,0 +1,10 @@
+--- a/src/logic.rs
++++ b/src/logic.rs
+@@ -1,6 +1,6 @@
+ fn status(blocking: bool, failed: usize, total: usize) -> i32 {
+     if failed == total {
+         return 2;
+     }
+-    i32::from(blocking)
++    if blocking { 1 } else if failed > 0 { 3 } else { 0 }
+ }

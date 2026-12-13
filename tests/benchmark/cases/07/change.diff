@@ -1,0 +1,15 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,7 +1,10 @@
+ def usage(events):
+     total = 0
+     unknown = 0
+     for event, price in events:
+-        if event == "finish":
+-            total += price or 0
++        if event == "start":
++            unknown += 1
++        elif event == "finish" and price is not None:
++            unknown -= 1
++            total += price
+     return total, unknown

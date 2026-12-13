@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "The second check of an already corrected line changes moved to ok.",
+  "source": "Reduced regression based on dfe693b"
+}

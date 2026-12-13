@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "After a priced finish and another start, a crash leaves zero unknown steps in the report.",
+  "source": "Reduced regression based on dfe693b"
+}

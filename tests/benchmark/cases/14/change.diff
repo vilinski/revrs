@@ -1,0 +1,8 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,2 +1,5 @@
+ def label(name, runner, previous):
++    for row in previous:
++        if row["name"] == name and not row["degraded"]:
++            return "reused from " + row["origin"]
+     return runner

@@ -1,0 +1,10 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,5 +1,6 @@
+ def select(trees, approved):
+     result = []
+     for files in trees:
+-        result.append([p for p in files if p == approved])
++        result.append([p for p in files
++                       if p == approved or p.startswith(approved + "/")])
+     return result

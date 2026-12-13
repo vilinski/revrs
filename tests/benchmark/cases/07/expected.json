@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "One priced step followed by an interrupted step returns the price and one unknown charge.",
+  "source": "Synthetic control based on dfe693b"
+}

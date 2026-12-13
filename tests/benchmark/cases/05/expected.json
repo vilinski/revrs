@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "You\u2019ve hit your usage limit returns false, so the caller retries a limited process.",
+  "source": "Reduced regression based on a3dd7ae"
+}

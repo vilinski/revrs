@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "Two cache reads in three total tokens give a lower bound of 66 percent.",
+  "source": "Synthetic control based on 645ef05"
+}

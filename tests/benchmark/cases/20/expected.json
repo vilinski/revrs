@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "Switching PATH between two installations of the same command leaves the key unchanged.",
+  "source": "Reduced regression based on dfe693b"
+}

@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "A file that becomes a directory raises ValueError even when the directory has only one child.",
+  "source": "Synthetic control based on cd05edc"
+}

@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "The German total 152.254 returns None instead of 152254.",
+  "source": "Reduced regression based on 396b0a8"
+}

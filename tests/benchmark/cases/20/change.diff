@@ -1,0 +1,9 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,5 +1,5 @@
+ def identity(revision, commands):
+-    return revision
++    return revision, tuple(sorted(commands.items()))
+ 
+ def current(revision):
+     return identity(revision, {"review": "review-cli"})

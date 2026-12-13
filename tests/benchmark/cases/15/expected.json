@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "Approval for file data also exports data/private when data becomes a directory.",
+  "source": "Reduced regression based on cd05edc"
+}

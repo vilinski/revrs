@@ -1,0 +1,8 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,4 +1,4 @@
+ import json
+ 
+ def key(revision, executor):
+-    return revision
++    return json.dumps({"revision": revision, "version": 2}, sort_keys=True)

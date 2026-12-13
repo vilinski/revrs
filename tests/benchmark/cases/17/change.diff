@@ -1,0 +1,12 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,6 +1,8 @@
+ def costs(events):
+     cents = 0
++    unknown = 0
+     for kind, price in events:
+         if kind == "finish":
+             cents += price or 0
+-    return cents
++            unknown += price is None
++    return cents, unknown

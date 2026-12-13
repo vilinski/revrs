@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "A zero timestamp in the report falls back to the positive manifest timestamp.",
+  "source": "Synthetic control based on dfe693b"
+}

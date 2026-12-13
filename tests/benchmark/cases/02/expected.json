@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "A blocking finding still fails the gate when one of two agents fails.",
+  "source": "Synthetic control based on a3dd7ae"
+}

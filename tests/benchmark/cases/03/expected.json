@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "A reused result makes a fully priced run appear to have missing cost data.",
+  "source": "Reduced regression based on dfe693b"
+}

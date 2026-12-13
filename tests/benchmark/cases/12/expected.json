@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "The parser reads 1.234.567 as 1234567 and rejects 1.234,567.",
+  "source": "Synthetic control based on 396b0a8"
+}

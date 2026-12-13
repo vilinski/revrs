@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "An unchanged roster keeps the old report shape. Each moved agent maps to its original runner.",
+  "source": "Synthetic control based on 645ef05"
+}

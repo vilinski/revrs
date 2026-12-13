@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "The archive keeps the original line endings and the decoder sees each line once.",
+  "source": "Synthetic control based on a3dd7ae"
+}

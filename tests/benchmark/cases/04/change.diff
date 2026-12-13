@@ -1,0 +1,15 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,8 +1,10 @@
+ def collect(trees, roots):
+-    seen = set()
++    seen = {}
+     for tree in trees:
+         for path in tree:
+             for root in roots:
+                 if path == root or path.startswith(root + "/"):
+-                    seen.add(root)
++                    leaf = path == root
++                    if seen.setdefault(root, leaf) != leaf:
++                        raise ValueError(root)
+     return set(roots) == set(seen)

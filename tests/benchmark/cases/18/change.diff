@@ -1,0 +1,10 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,2 +1,6 @@
+ def compact(rows):
+-    return {"count": len(rows)}
++    out = {"count": len(rows)}
++    moved = {row.name: row.moved_from for row in rows if row.moved_from}
++    if moved:
++        out["moved_from"] = moved
++    return out

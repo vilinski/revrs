@@ -1,0 +1,10 @@
+--- a/src/logic.py
++++ b/src/logic.py
+@@ -1,2 +1,6 @@
+ def started(report, manifest):
+-    return report.get("started", 0)
++    for record in (report, manifest):
++        at = record.get("started", 0)
++        if at > 0:
++            return at
++    return 0

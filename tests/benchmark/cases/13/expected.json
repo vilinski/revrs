@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "A stalled process with limit text in its log gets no retry.",
+  "source": "Reduced regression based on a3dd7ae"
+}

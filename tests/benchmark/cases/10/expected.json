@@ -1,0 +1,5 @@
+{
+  "defect": false,
+  "description": "Even with umask 000 the new file has mode 0600. A second open fails.",
+  "source": "Synthetic control based on a3dd7ae"
+}

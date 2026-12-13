@@ -1,0 +1,5 @@
+{
+  "defect": true,
+  "description": "An unmarked goal bullet disappears from a custom template when the goal is absent.",
+  "source": "Reduced regression based on 0be1d13"
+}
