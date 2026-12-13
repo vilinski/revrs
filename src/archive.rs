@@ -118,25 +118,26 @@ pub struct PriorRound {
     pub report: Option<Value>,
 }
 
+fn read_json(path: PathBuf) -> Option<Value> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn start_time(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let at = chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
+    (at.timestamp() > 0).then(|| at.with_timezone(&chrono::Utc))
+}
+
 /// Every finished round of a task, oldest first.
 pub fn prior_rounds(task_dir: &Path) -> Result<Vec<PriorRound>, String> {
     let mut out = Vec::new();
     for name in task::rounds(task_dir)? {
         let dir = task_dir.join(&name);
         let mtime = fs::metadata(&dir).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        let report: Option<Value> = fs::read(dir.join(task::FINDINGS_FILE)).ok().and_then(|d| serde_json::from_slice(&d).ok());
+        let report = read_json(dir.join(task::FINDINGS_FILE));
         let started = report
             .as_ref()
-            .and_then(|r| r.pointer("/stats/started_at"))
-            .and_then(Value::as_str)
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .filter(|t| t.timestamp() > 0);
-        let started = started.or_else(|| {
-            let manifest: Value = serde_json::from_slice(&fs::read(dir.join(task::MANIFEST_FILE)).ok()?).ok()?;
-            let at = chrono::DateTime::parse_from_rfc3339(manifest["started_at"].as_str()?).ok()?;
-            (at.timestamp() > 0).then(|| at.with_timezone(&chrono::Utc))
-        });
+            .and_then(|r| start_time(&r["stats"]["started_at"]))
+            .or_else(|| start_time(&read_json(dir.join(task::MANIFEST_FILE))?["started_at"]));
         out.push(PriorRound { name, started, mtime, report });
     }
     out.sort_by_key(|r| r.started.map(std::time::SystemTime::from).unwrap_or(r.mtime));
@@ -293,7 +294,6 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
     let root = std::path::absolute(tasks_dir).map_err(|e| format!("resolve tasks directory: {e}"))?;
     let (mut tasks, mut skipped) = (Vec::new(), Vec::new());
     let mut agents: serde_json::Map<String, Value> = Default::default();
-    let read = |p: PathBuf| -> Option<Value> { fs::read(p).ok().and_then(|d| serde_json::from_slice(&d).ok()) };
     let count = |v: &Option<Value>, key: &str| -> Value {
         v.as_ref().and_then(|v| v.get(key)).and_then(Value::as_array).map(|a| a.len().into()).unwrap_or(Value::Null)
     };
@@ -306,12 +306,12 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
         for prior in prior_rounds(&dir)? {
             let name = prior.name;
             let rd = dir.join(&name);
-            let Some(manifest) = read(rd.join(task::MANIFEST_FILE)) else {
+            let Some(manifest) = read_json(rd.join(task::MANIFEST_FILE)) else {
                 skipped.push(format!("{id}/{name}: manifest does not decode"));
                 continue;
             };
             let (found, synth, verified) =
-                (read(rd.join(task::FOUND_FILE)), read(rd.join(task::DEDUPED_FILE)), read(rd.join(task::VERIFIED_FILE)));
+                (read_json(rd.join(task::FOUND_FILE)), read_json(rd.join(task::DEDUPED_FILE)), read_json(rd.join(task::VERIFIED_FILE)));
             let retries = fs::read_to_string(rd.join(task::EVENTS_FILE))
                 .ok()
                 .map(|s| s.lines().filter(|l| l.contains("\"kind\":\"agent_retried\"")).count());

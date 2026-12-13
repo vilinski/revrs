@@ -271,6 +271,17 @@ pub struct StageRun {
     pub note: String,
 }
 
+impl StageRun {
+    /// Count all billed work, including a failed attempt that returned partial usage.
+    pub fn record_attempt(&mut self, result: &Result<crate::exec::RunResult, String>) {
+        self.cost.attempt(result);
+        if let Ok(run) = result {
+            self.tokens += run.tokens;
+            self.usage.add(run.usage);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Stats {

@@ -59,15 +59,15 @@ class Offline(unittest.TestCase):
             reviewer = context / "reviewer"
             reviewer.write_text(REVIEWER.replace("HOST_FILE", str(host)))
             reviewer.chmod(0o755)
-            for volume in (False, True):
+            for extra in ("", "VOLUME /extra", "ENV TEST_SETTING=forbidden"):
                 (context / "Dockerfile").write_text(
                     f"FROM {BASE}\nLABEL probe={context.parent.name}\nCOPY reviewer /reviewer\n"
-                    + ("VOLUME /extra\n" if volume else ""))
+                    + extra + "\n")
                 image = subprocess.check_output(
                     [*DOCKER, "build", "--pull=false", "--network=none", "-q", "."],
                     cwd=context, env=dict(os.environ, BUILDX_CONFIG=tmp), text=True).strip()
                 self.addCleanup(subprocess.check_call, [*DOCKER, "image", "rm", "--no-prune", image])
-                if volume:
+                if extra:
                     self.review(image, "clean\n", 2)
                     continue
                 patch = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-input.unwrap()\n+input?\n"

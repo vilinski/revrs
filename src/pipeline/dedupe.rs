@@ -88,12 +88,7 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
             cancel: &cfg.cancel,
         };
         let result = cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(NAME, false, kind, t));
-        // a failed attempt still spent what it spent
-        stage_run.cost.attempt(&result);
-        if let Ok(r) = &result {
-            stage_run.tokens += r.tokens;
-            stage_run.usage.add(r.usage);
-        }
+        stage_run.record_attempt(&result);
         match super::find::judge(NAME, result).and_then(|raw| parse(&raw).map_err(Fault::from)) {
             Ok(groups) => {
                 let (mut out, notes) = apply(&groups, &inputs);

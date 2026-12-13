@@ -441,36 +441,40 @@ impl Compose {
     pub fn render(&self, body: &str) -> Result<String, String> {
         let mut out = String::with_capacity(body.len());
         // Optional path bullets stand alone. Keep inline substitutions in custom templates compatible.
-        let filtered = body
-            .split_inclusive('\n')
-            .filter_map(|line| {
-                let Some(bullet) = line.strip_prefix("<!-- optional -->") else { return Some(line) };
-                let missing = ["PROFILE", "GOAL", "CONTEXT"].iter().any(|key| {
-                    bullet.starts_with(&format!("- `{{{{{key}}}}}` "))
-                        && self.vars.get(*key).is_some_and(|v| v == crate::cli::NONE_PROVIDED)
-                });
-                (!missing).then_some(bullet)
-            })
-            .collect::<String>();
-        let mut rest = filtered.as_str();
-        while let Some(i) = rest.find("{{") {
-            out.push_str(&rest[..i]);
-            let after = &rest[i + 2..];
-            match after.find("}}") {
-                Some(j) if is_var_name(&after[..j]) => {
-                    let name = &after[..j];
-                    out.push_str(self.vars.get(name).ok_or_else(|| format!("unresolved variable {{{{{name}}}}}"))?);
-                    rest = &after[j + 2..];
+        for line in body.split_inclusive('\n') {
+            let mut rest = line;
+            if let Some(bullet) = line.strip_prefix("<!-- optional -->") {
+                let key = bullet.strip_prefix("- `{{").and_then(|s| s.split_once("}}` "));
+                if matches!(key, Some((name @ ("PROFILE" | "GOAL" | "CONTEXT"), _))
+                    if self.vars.get(name).is_some_and(|v| v == crate::cli::NONE_PROVIDED))
+                {
+                    continue;
                 }
-                _ => {
-                    out.push_str("{{");
-                    rest = after;
+                rest = bullet;
+            }
+            while let Some(i) = rest.find("{{") {
+                out.push_str(&rest[..i]);
+                let after = &rest[i + 2..];
+                match after.find("}}") {
+                    Some(j) if is_var_name(&after[..j]) => {
+                        let name = &after[..j];
+                        out.push_str(self.vars.get(name).ok_or_else(|| format!("unresolved variable {{{{{name}}}}}"))?);
+                        rest = &after[j + 2..];
+                    }
+                    _ => {
+                        out.push_str("{{");
+                        rest = after;
+                    }
                 }
             }
+            out.push_str(rest);
         }
-        out.push_str(rest);
-        if !self.history.trim().is_empty() {
-            out = format!("{out}\n\n{}\n\n{HISTORY_GUARD}", self.history.trim());
+        let history = self.history.trim();
+        if !history.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(history);
+            out.push_str("\n\n");
+            out.push_str(HISTORY_GUARD);
         }
         Ok(out)
     }

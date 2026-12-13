@@ -29,9 +29,9 @@ fn check_image(image: &str) -> Result<(), String> {
     // VOLUME creates mounts even without a single -v flag. Check the exact ID before sending data.
     let info =
         docker().args(["image", "inspect", image]).stderr(Stdio::null()).output().map_err(|e| format!("inspect offline image: {e}"))?;
-    let images: [serde_json::Value; 1] = serde_json::from_slice(&info.stdout).map_err(|_| "cannot inspect local reviewer image")?;
-    let config = &images[0]["Config"];
-    if !info.status.success() || images[0]["Id"] != image || !config.is_object() || !config["Volumes"].is_null() {
+    let [metadata]: [serde_json::Value; 1] = serde_json::from_slice(&info.stdout).map_err(|_| "cannot inspect local reviewer image")?;
+    let config = &metadata["Config"];
+    if !info.status.success() || metadata["Id"] != image || !config.is_object() || !config["Volumes"].is_null() {
         return Err("cannot verify local image ID and absence of volumes".into());
     }
     if !config["Env"].is_null()
@@ -64,9 +64,24 @@ pub fn run(image: &str) -> Result<Vec<Finding>, String> {
     if !status.success() || read.is_err() || drained.is_err() || report.len() as u64 > MAX {
         return Err(format!("offline review failed or exceeded the output limit ({status})"));
     }
-    let findings: Vec<Finding> = serde_json::from_slice(&report).map_err(|_| "invalid offline findings")?;
+    decode(&report)
+}
+
+fn decode(report: &[u8]) -> Result<Vec<Finding>, String> {
+    let findings: Vec<Finding> = serde_json::from_slice(report).map_err(|_| "invalid offline findings")?;
     if findings.iter().any(|f| f.description.trim().is_empty()) {
         return Err("empty offline finding".into());
     }
     Ok(findings)
+}
+
+#[test]
+fn rejects_mutable_images_and_invalid_reports() {
+    for image in ["alpine:3", "sha256:0123", "--privileged"] {
+        assert!(check_image(image).is_err());
+    }
+    for report in ["", "{}", "[{}]", r#"[{"patch_line":0,"description":"bug"}]"#, r#"[{"patch_line":1,"description":" "}]"#] {
+        assert!(decode(report.as_bytes()).is_err());
+    }
+    assert!(decode(b"[]").unwrap().is_empty());
 }

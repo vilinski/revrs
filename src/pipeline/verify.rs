@@ -176,15 +176,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
     };
     let result = ctx.cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));
     ctx.stagger.release();
-    // counted before the result is judged: the run total is what was billed, not what was useful
-    {
-        let mut totals = totals.lock().unwrap();
-        totals.cost.attempt(&result);
-        if let Ok(r) = &result {
-            totals.tokens += r.tokens;
-            totals.usage.add(r.usage);
-        }
-    }
+    totals.lock().unwrap().record_attempt(&result);
     let raw = match result.and_then(crate::exec::RunResult::checked).map(|r| r.structured.unwrap_or_default()) {
         Ok(raw) if !raw.trim().is_empty() => raw,
         Ok(_) => return fail(format!("verify {} returned no structured output", g.name)),
