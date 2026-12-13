@@ -26,9 +26,9 @@ State the trigger and observable consequence. Identify any evidence you could no
 
 ## Input paths
 
-- `{{GOAL}}` gives the intended outcome.
-- `{{PROFILE}}` gives the project rules.
-- `{{CONTEXT}}` contains supporting material.
+<!-- optional -->- `{{GOAL}}` gives the intended outcome.
+<!-- optional -->- `{{PROFILE}}` gives the project rules.
+<!-- optional -->- `{{CONTEXT}}` contains supporting material.
 - `{{WORKDIR}}` is the command directory.
 
 ## Severity bar

@@ -17,7 +17,7 @@ Trace each hypothesis through callers, checks, tests and downstream effects.
 Look for evidence that disproves it. Follow the path as deeply as necessary within the limits.
 State the trigger and observable consequence. Identify any evidence you could not check.
 
-- `{{PROFILE}}` gives the project rules.
+<!-- optional -->- `{{PROFILE}}` gives the project rules.
 - `{{WORKDIR}}` is the command directory.
 
 ## For each finding

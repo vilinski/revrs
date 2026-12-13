@@ -443,10 +443,13 @@ impl Compose {
         // Optional path bullets stand alone. Keep inline substitutions in custom templates compatible.
         let filtered = body
             .split_inclusive('\n')
-            .filter(|line| {
-                !["PROFILE", "GOAL", "CONTEXT"].iter().any(|key| {
-                    line.starts_with(&format!("- `{{{{{key}}}}}` ")) && self.vars.get(*key).is_some_and(|v| v == crate::cli::NONE_PROVIDED)
-                })
+            .filter_map(|line| {
+                let Some(bullet) = line.strip_prefix("<!-- optional -->") else { return Some(line) };
+                let missing = ["PROFILE", "GOAL", "CONTEXT"].iter().any(|key| {
+                    bullet.starts_with(&format!("- `{{{{{key}}}}}` "))
+                        && self.vars.get(*key).is_some_and(|v| v == crate::cli::NONE_PROVIDED)
+                });
+                (!missing).then_some(bullet)
             })
             .collect::<String>();
         let mut rest = filtered.as_str();
