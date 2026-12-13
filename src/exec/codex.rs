@@ -217,7 +217,14 @@ impl Stderr {
         let armed = std::mem::take(&mut self.want_tokens);
         self.at_end = false;
         if armed {
-            if let Ok(n) = t.replace(',', "").parse::<u64>() {
+            // Codex uses the local thousands separator, including dots on German systems.
+            let separator = if t.contains('.') { '.' } else { ',' };
+            let mut groups = t.split(separator);
+            let first = groups.next().unwrap();
+            if t.contains(separator) && (!(1..=3).contains(&first.len()) || groups.any(|g| g.len() != 3)) {
+                return;
+            }
+            if let Ok(n) = t.replace(separator, "").parse::<u64>() {
                 (self.tokens, self.at_end) = (n, true);
             }
         }
@@ -351,6 +358,16 @@ mod tests {
         assert_eq!(infos.len(), 3, "model, sandbox and effort once each: {infos:?}");
         let out = json_answer(include_str!("../../tests/fixtures/codex-clean.txt"), "findings").unwrap();
         assert!(crate::finding::answered(&out, crate::finding::Stage::Find));
+    }
+
+    #[test]
+    fn localized_token_footer() {
+        for (text, expected) in [("152.254", 152254), ("1.234.567", 1234567), ("152254", 152254), ("1.5", 0), ("1.000,000", 0)] {
+            let mut err = Stderr::default();
+            err.line("tokens used");
+            err.line(text);
+            assert_eq!(err.total(), expected, "{text}");
+        }
     }
 
     #[test]
