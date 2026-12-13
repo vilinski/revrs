@@ -101,7 +101,7 @@ pub struct Cli {
 pub enum Cmd {
     /// review an approved patch from stdin with a local offline reviewer
     Offline {
-        /// full local Docker image ID (sha256 followed by a colon and 64 hex digits)
+        /// full local Docker image ID (sha256 followed by a colon and 64 lowercase hex digits)
         #[arg(long)]
         image: String,
     },

@@ -324,6 +324,7 @@ It does not change the isolation of Claude, Codex or any ordinary review.
 Build a Linux image with an executable /reviewer and all its dependencies, including any local model weights.
 Use a CPU model that fits in 8 GiB with at most 128 processes and threads.
 Include /bin/sh and the BusyBox utilities in [the startup checks](assets/offline.sh).
+Install these utilities, including timeout, under /bin or /usr/bin.
 Declare no volumes and no environment settings except PATH.
 Use a trusted reviewer that treats stdin as data and never executes patch text or tool calls.
 Keep secrets out of all layers, metadata and weights.
@@ -334,12 +335,28 @@ The container runs as UID and GID 65534 with a read-only root, no capabilities, 
 Docker still provides system files, virtual filesystems and loopback.
 The startup script checks mounts, network interfaces, privileges and write access before starting /reviewer.
 The reviewer gets a fixed PATH and HOME.
-It reads the patch through EOF and has 600 seconds to exit with status 0.
-Write one JSON array to stdout, with one-based patch line numbers and nonempty descriptions.
+The host reads a nonempty patch of up to 16 MiB.
+It allows 15 seconds for Docker inspection and 630 seconds for the Docker run.
+The reviewer gets 600 seconds inside the container.
+It must read stdin through EOF and exit with status 0.
+Write one JSON object to stdout.
+Set `patch_sha256` to the lowercase SHA-256 digest of the exact input bytes, including any final newline.
+This confirms receipt of the bytes.
+You must still trust the reviewer to analyze them.
+Use one-based patch line numbers and nonempty descriptions in `findings`.
 Use an empty array for a clean patch.
+For example, the following Python code formats a response.
 
-```json
-[{"patch_line":5,"description":"Missing input can panic."}]
+```python
+import hashlib
+import json
+import sys
+
+patch = sys.stdin.buffer.read()
+findings = review(patch)  # Your local model returns a list of findings.
+# Example entry: {"patch_line": 5, "description": "Missing input can panic."}
+print(json.dumps({"patch_sha256": hashlib.sha256(patch).hexdigest(),
+                  "findings": findings}))
 ```
 
 revrs prints the array under `findings` and exits with 0 for no findings or 1 for findings.

@@ -22,20 +22,24 @@ test ! -e /tmp/host-only
 if cat 'HOST_FILE' 2>/dev/null; then exit 3; fi
 if (echo changed > 'HOST_FILE') 2>/dev/null; then exit 3; fi
 if (echo changed > /tmp/inside) 2>/dev/null; then exit 3; fi
-read -r header
-case "$header" in
-    crash) echo '[]'; exit 1 ;;
-    invalid) echo '[{}]'; exit 0 ;;
-    large) head -c 4194305 /dev/zero; exit 0 ;;
+data=$(cat; printf x)
+data=${data%x}
+hash=$(printf '%s' "$data" | sha256sum | cut -d' ' -f1)
+case "$data" in
+    crash*) echo '[]'; exit 1 ;;
+    invalid*) echo '[{}]'; exit 0 ;;
+    large*) head -c 4194305 /dev/zero; exit 0 ;;
+    partial*) hash=bad ;;
 esac
-awk '
-    /^\+.*\.unwrap\(\)/ {
-        printf "[{\"patch_line\":%d,\"description\":\"Missing input can panic.\"}]\n", NR+1
+printf '{"patch_sha256":"%s","findings":' "$hash"
+printf '%s' "$data" | awk '
+    /^\+.*\.unwrap\(\)/ && !found {
+        printf "[{\"patch_line\":%d,\"description\":\"Missing input can panic.\"}]", NR
         found = 1
-        exit
     }
     END { if (!found) print "[]" }
 '
+echo '}'
 """
 
 
@@ -65,7 +69,7 @@ class Offline(unittest.TestCase):
                     + extra + "\n")
                 image = subprocess.check_output(
                     [*DOCKER, "build", "--pull=false", "--network=none", "-q", "."],
-                    cwd=context, env=dict(os.environ, BUILDX_CONFIG=tmp), text=True).strip()
+                    timeout=60, cwd=context, env=dict(os.environ, BUILDX_CONFIG=tmp), text=True).strip()
                 self.addCleanup(subprocess.check_call, [*DOCKER, "image", "rm", "--no-prune", image])
                 if extra:
                     self.review(image, "clean\n", 2)
@@ -74,7 +78,7 @@ class Offline(unittest.TestCase):
                 self.assertEqual(self.review(image, patch, 0), [])
                 self.assertEqual(self.review(image, patch.replace("input?", "data.unwrap()"), 1),
                                  [{"patch_line": 5, "description": "Missing input can panic."}])
-                for line in ("crash", "invalid", "large"):
+                for line in ("crash", "invalid", "large", "partial"):
                     self.review(image, line + "\n", 2)
             self.assertEqual(host.read_text(), "original")
             self.review("sha256:" + "0" * 64, "clean\n", 2)
