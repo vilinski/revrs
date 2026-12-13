@@ -15,7 +15,7 @@ class Snapshot(unittest.TestCase):
             repo.mkdir()
 
             def git(*args):
-                return subprocess.check_output(["git", "-c", "user.name=test",
+                return subprocess.check_output(["git", "-c", "commit.gpgsign=false", "-c", "user.name=test",
                                                 "-c", "user.email=test@example.org",
                                                 *args], cwd=repo).decode().strip()
 
@@ -24,10 +24,15 @@ class Snapshot(unittest.TestCase):
             (repo / "crates/file").write_text("before")
             (repo / "crates-extra").write_text("private")
             (repo / "link").symlink_to("crates-extra")
+            (repo / "approved").write_text("public")
             git("add", ".")
             git("commit", "-qm", "base")
             base = git("rev-parse", "HEAD")
             (repo / "crates/file").write_text("after")
+            (repo / "approved").unlink()
+            (repo / "approved").mkdir()
+            (repo / "approved/private").write_text("private")
+            git("add", ".")
             git("commit", "-qam", "head")
             head = git("rev-parse", "HEAD")
             (repo / "crates/file").write_text("dirty")
@@ -43,7 +48,7 @@ class Snapshot(unittest.TestCase):
             self.assertEqual((root / "head/crates/file").read_text(), "after")
             self.assertEqual(len(list(root.rglob("*"))), 7)
             self.assertNotIn("extra", (root / "scope.md").read_text())
-            for path in ["link", "../", "/tmp", ".git", "*", "missing", "crates/../link"]:
+            for path in ["approved", "link", "../", "/tmp", ".git", "*", "missing", "crates/../link"]:
                 self.assertNotEqual(run("crates", path).returncode, 0)
             self.assertEqual(list(Path(tmp).resolve().glob("review-*")), [root])
 

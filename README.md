@@ -284,11 +284,11 @@ Choose a trusted directory outside the checkout.
 
 ```sh
 bundle=$(python3 tools/export_review.py "$BASE" "$HEAD_SHA" \
-  "$TMPDIR" crates defaults README.md) || exit 1
+  "$TMPDIR" src assets/defaults README.md) || exit 1
 ```
 
 The utility exports raw regular blobs from each commit and a change map.
-It uses literal repository paths and rejects links, submodules, unsafe names and unmatched requests.
+It uses literal repository paths and rejects links, submodules, unsafe names, file-to-directory changes and unmatched requests.
 It omits Git history, local edits, filters, executable permissions and files outside the list.
 It records Git modes in the map.
 A rename across the boundary appears as an addition or deletion.
@@ -373,7 +373,9 @@ revrs checks file identities, sizes and change times against the key before and 
 It compares the revision, input hashes, prompt origins, version, settings and work directory with the completed source manifest.
 It checks the find snapshot hash before reuse.
 These checks detect stale keys and accidental changes on local filesystems with reliable change times.
-They cannot authenticate a dishonest caller, a rewritten archive or an unreported checkout change.
+Keep the executor environment and wrapper dependencies fixed.
+The key includes executable paths and file metadata.
+These checks cannot authenticate a dishonest caller, a rewritten archive or an unreported checkout change.
 Use a full rerun if any assumption fails.
 
 Keyed rounds omit prior inventory from prompts.

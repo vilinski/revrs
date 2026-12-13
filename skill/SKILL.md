@@ -25,9 +25,15 @@ paths=$(revrs new --task <id> --round <round>)
 scope=$(jq -r .scope <<<"$paths"); goal=$(jq -r .goal <<<"$paths")
 ```
 
-The caller resolves both commit IDs and checks the target against HEAD and the working tree.
+Choose the scope that matches the request.
+For uncommitted changes, review the requested staged, unstaged and untracked files in the actual worktree.
+Use the worktree for quote checks and keep the changes intact.
+For a proposal, name the document and the relevant code.
+Use ordinary runs without a review key for these scopes.
+
+For a committed range, resolve both commit IDs and check the target against HEAD and the working tree.
 For a three-dot comparison, pin the merge base as the first endpoint.
-If HEAD differs or local edits exist, use a clean checkout of the target or an isolated snapshot.
+For a committed range with a different HEAD or local edits, use a clean checkout of the target or an isolated snapshot.
 Run checks there and set `--workdir` there so quote checks see the same files.
 Write both IDs, a path and size map command, and per-path diff commands in `$scope`.
 State separately which paths reviewers may read, where they may report findings and what models may receive.

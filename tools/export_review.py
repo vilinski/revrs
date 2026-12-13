@@ -30,7 +30,7 @@ def export(base, head, allowed, parent):
         raise ValueError("choose a private parent outside the checkout")
     root = Path(tempfile.mkdtemp(dir=parent, prefix="review-"))
     try:
-        matched = set()
+        matched = {}
         trees = []
         for label, rev in (("base", base), ("head", head)):
             if (not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", rev)
@@ -48,7 +48,10 @@ def export(base, head, allowed, parent):
                 hits = {p for p in allowed if name == p or name.startswith(p + "/")}
                 if not hits:
                     continue
-                matched.update(hits)
+                for approved in hits:
+                    kind = "file" if name == approved else "directory"
+                    if matched.setdefault(approved, kind) != kind:
+                        raise ValueError(f"approved path changed type: {approved!r}")
                 validate(name)
                 mode, kind, oid = meta.split()
                 if mode not in (b"100644", b"100755") or kind != b"blob":
@@ -58,7 +61,7 @@ def export(base, head, allowed, parent):
                 with path.open("xb") as out:
                     out.write(git("cat-file", "blob", oid.decode()))
                 tree[name] = (mode.decode(), oid, path.stat().st_size)
-        if set(allowed) != matched:
+        if set(allowed) != set(matched):
             raise ValueError("a requested path is absent from both commits")
         before, after = trees
         lines = [f"Compare ../base ({base}) with . ({head}).",
