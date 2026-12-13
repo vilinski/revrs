@@ -37,6 +37,19 @@ impl Bench {
             .unwrap()
     }
 
+    fn review_key(&self, input: &Path, rev: &str) -> PathBuf {
+        let key = self.root.join("key.json");
+        let out = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/review_key.py"))
+            .arg(rev.repeat(40))
+            .arg(input)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        std::fs::write(&key, out.stdout).unwrap();
+        key
+    }
+
     fn round(&self, run: &str) {
         let out = self.cmd(&["new", "--task", "pr-1", "--round", run], &[]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -343,15 +356,7 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
         if changed {
             std::fs::write(input.join("goal.md"), "another goal").unwrap();
         }
-        let key = b.root.join("key.json");
-        let out = Command::new("python3")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/review_key.py"))
-            .arg(rev.repeat(40))
-            .arg(input)
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        std::fs::write(&key, out.stdout).unwrap();
+        let key = b.review_key(&input, rev);
         let mut args = vec!["--task", "pr-1", "--round", run, "--profile", "focused", "--review-key", key.to_str().unwrap()];
         args.extend(extra);
         if run == "changed-runner" {
@@ -379,6 +384,8 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
     let cached = &rep["sources"]["agents"][0];
     assert_eq!(cached["reused_from"], "01");
     assert_eq!(cached["tokens"], 0);
+    assert_eq!(cached["cost"]["known_usd"], 0.0);
+    assert!(b.artifact("05/stages/1-found.json").contains("\"anchor\": \"moved\""));
     assert!(cached.get("usage").is_none());
     assert_eq!(rep["findings"][0]["sources"], serde_json::json!(["bugs", "adversarial"]));
     assert_eq!(rep["findings"][0]["verdict"], "confirmed");
@@ -471,4 +478,90 @@ fn short_claude_runs_default_to_five_minutes_unless_the_caller_sets_a_ttl() {
             assert_eq!(event["cache_5m"].as_str(), expected, "{setting:?}");
         }
     }
+}
+
+#[test]
+fn custom_optional_path_bullet_keeps_scope_restrictions() {
+    let b = Bench::new("custom-goal");
+    let dir = b.root.join("cfg/lenses");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("bugs.md"), "---\ndescription: test\n---\n- `{{GOAL}}` read only files authorized by `{{SCOPE}}`.").unwrap();
+    b.review("01", &[], &[]);
+    assert!(b.artifact("01/prompts/agents/bugs.md").contains("read only files authorized by"));
+}
+
+#[test]
+fn stats_orders_a_round_without_a_report_by_manifest_time() {
+    let b = Bench::new("order");
+    for id in ["01", "02"] {
+        b.review(id, &["--only", "claude"], &[]);
+    }
+    std::fs::remove_file(b.root.join("repo/.revrs/tasks/pr-1/01/findings.json")).unwrap();
+    let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    assert_eq!(stats["tasks"][0]["rounds"][0]["round"], "01");
+}
+
+#[test]
+fn interrupted_opencode_keeps_the_known_subtotal_and_marks_the_gap() {
+    use std::os::unix::fs::PermissionsExt;
+    for flag in ["--idle-timeout", "--hard-timeout"] {
+        let b = Bench::new(flag);
+        let dir = b.root.join("cfg/profiles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("focused.md"),
+            "---\nmodel: claude\nagents:\n  - {name: bugs, lenses: [bugs]}\n  - {name: peer, lenses: [bugs], model: opencode}\n---\n",
+        )
+        .unwrap();
+        let script = b.root.join("incomplete");
+        let step = include_str!("fixtures/opencode-clean.jsonl").lines().find(|line| line.contains("step_finish")).unwrap();
+        let price = serde_json::from_str::<Value>(step).unwrap()["part"]["cost"].as_f64().unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ncat >/dev/null\ncat <<'END'\n{step}\n{{\"type\":\"step_start\"}}\nEND\nsleep 10\n"))
+            .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, rep, err) = b.review("01", &[flag, "1s", "--no-verify"], &[("REVRS_OPENCODE_BIN", script.to_str().unwrap())]);
+        let peer = &rep["sources"]["agents"][1];
+        assert_eq!(peer["cost"]["known_usd"], price * 2.0, "{err}");
+        assert_eq!(peer["cost"]["unknown"], 2, "{err}");
+    }
+}
+
+#[test]
+fn keyed_retry_rejects_replaced_executable_and_invalid_workdir_text() {
+    use std::os::unix::ffi::OsStringExt;
+    let b = Bench::new("identity");
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let run = |id: &str, bindir: &Path| {
+        b.round(id);
+        let input = b.root.join("repo/.revrs/tasks/pr-1").join(id).join("input");
+        let key = b.review_key(&input, "a");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_revrs"));
+        cmd.current_dir(b.root.join("repo"))
+            .arg("--config-dir")
+            .arg(b.root.join("cfg"))
+            .args(["--task", "pr-1", "--round", id, "--profile", "focused", "--review-key"])
+            .arg(&key)
+            .env("REVRS_CLAUDE_BIN", "claude")
+            .env("REVRS_CODEX_BIN", fake.join("codex"))
+            .env("FAKE_CODEX_FAIL", "1")
+            .env("PATH", format!("{}:{}", bindir.display(), std::env::var("PATH").unwrap()));
+        if id == "bad" {
+            let path = b.root.join(std::ffi::OsString::from_vec(vec![0xff]));
+            if std::fs::create_dir(&path).is_err() {
+                return None;
+            }
+            cmd.arg("--workdir").arg(path);
+        } else if id != "01" {
+            cmd.args(["--reuse-find", "01", "--only", "claude"]);
+        }
+        Some(cmd.output().unwrap())
+    };
+    if let Some(bad) = run("bad", &fake) {
+        assert_eq!(bad.status.code(), Some(2));
+    }
+    let first = run("01", &fake).unwrap();
+    assert_eq!(first.status.code(), Some(1), "{}", String::from_utf8_lossy(&first.stderr));
+    std::fs::copy(fake.join("claude"), b.root.join("claude")).unwrap();
+    let changed = run("02", &b.root).unwrap();
+    assert_eq!(changed.status.code(), Some(2), "{}", String::from_utf8_lossy(&changed.stderr));
 }

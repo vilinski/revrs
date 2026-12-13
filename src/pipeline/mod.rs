@@ -405,7 +405,7 @@ fn launch(cfg: &Config<'_>) -> Launch {
         let runner = cfg
             .reused
             .as_ref()
-            .and_then(|rep| rep.sources.agents.iter().find(|a| a.name == spec.name && !a.degraded))
+            .and_then(|rep| crate::reuse::successful(rep, &spec.name))
             .map(|stat| format!("reused from {}", stat.reused_from))
             .unwrap_or_else(|| spec.runner.to_string());
         out.agents.push(LaunchAgent { name: spec.name.clone(), runner, lenses: spec.lenses.clone() });

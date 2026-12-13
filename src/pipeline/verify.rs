@@ -185,7 +185,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
             totals.usage.add(r.usage);
         }
     }
-    let raw = match result.map(|r| r.structured.unwrap_or_default()) {
+    let raw = match result.and_then(crate::exec::RunResult::checked).map(|r| r.structured.unwrap_or_default()) {
         Ok(raw) if !raw.trim().is_empty() => raw,
         Ok(_) => return fail(format!("verify {} returned no structured output", g.name)),
         Err(e) => return fail(format!("verify {}: {e}", g.name)),

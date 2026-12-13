@@ -62,6 +62,7 @@ pub fn check_all<'a>(workdir: &Path, findings: impl Iterator<Item = &'a mut Find
 /// Checks one finding and records the result in `anchor`, correcting `line` when the quote sits
 /// elsewhere. A finding naming no file, or quoting nothing, is left unmarked.
 pub fn check(workdir: &Path, f: &mut Finding) {
+    let previously_moved = f.anchor == MOVED;
     f.anchor.clear();
     let quote: Vec<&str> = f.evidence.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if f.file.trim().is_empty() || quote.is_empty() {
@@ -95,7 +96,7 @@ pub fn check(workdir: &Path, f: &mut Finding) {
     // file-level finding and is left alone
     let overlaps = |h: &usize| f.line <= (*h + quote.len() - 1) as i64 && claimed_end >= *h as i64;
     if f.line <= 0 || hits.iter().any(overlaps) {
-        f.anchor = OK.into();
+        f.anchor = if previously_moved { MOVED } else { OK }.into();
         return;
     }
     // the line is corrected only when the quote can be in one place. A quote that occurs several

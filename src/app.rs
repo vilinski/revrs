@@ -76,7 +76,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     };
     let key = crate::reuse::identity(cli, &rc, knobs, set, full)?;
     let reused = crate::reuse::load(cli, &rc, &key)?;
-    let cached = |name: &str| reused.as_ref().and_then(|r| r.sources.agents.iter().find(|a| a.name == name && !a.degraded));
+    let cached = |name: &str| reused.as_ref().and_then(|r| crate::reuse::successful(r, name));
     let moves = roster
         .iter()
         .filter(|a| cached(&a.name).is_none() && !a.moved_from.is_empty())

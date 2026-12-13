@@ -65,6 +65,8 @@ pub struct Request<'a> {
 /// whether that degrades the source is the pipeline's call.
 #[derive(Debug, Default, Clone)]
 pub struct RunResult {
+    /// An interrupted process can still have billable steps.
+    pub failure: Option<String>,
     pub cost: crate::finding::Cost,
     pub structured: Option<String>,
     pub raw: String,
@@ -75,6 +77,16 @@ pub struct RunResult {
     pub actual_model: String,
     pub tokens: u64,
     pub usage: crate::finding::Usage,
+}
+
+impl RunResult {
+    /// Check for a late process error after charging any usage already received.
+    pub fn checked(self) -> Result<Self, String> {
+        match self.failure {
+            Some(e) => Err(e),
+            None => Ok(self),
+        }
+    }
 }
 
 pub trait Runner: Send + Sync {

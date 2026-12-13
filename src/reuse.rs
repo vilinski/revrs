@@ -45,6 +45,28 @@ pub fn digest(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Include the resolved file identity so a PATH change or a replacement at the
+/// same path invalidates the key. Wrappers and their dependencies remain trusted.
+fn executable_identity(name: &str, workdir: &Path) -> Value {
+    use std::os::unix::ffi::OsStrExt;
+    let command = crate::exec::proc::binary(name);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let candidates = std::env::split_paths(&path).map(|dir| workdir.join(dir).join(&command));
+    let direct = command.contains('/');
+    let resolved = std::iter::once(workdir.join(&command)).filter(|_| direct).chain(candidates.filter(|_| !direct)).find_map(|file| {
+        let meta = fs::metadata(&file).ok()?;
+        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            return None;
+        }
+        Some(json!([digest(file.as_os_str().as_bytes()), meta.dev(), meta.ino(), meta.size(), meta.ctime(), meta.ctime_nsec()]))
+    });
+    json!({"command":command,"file":resolved})
+}
+
+pub fn successful<'a>(rep: &'a Report, name: &str) -> Option<&'a crate::finding::SourceStat> {
+    rep.sources.agents.iter().find(|a| a.name == name && !a.degraded)
+}
+
 pub fn identity(cli: &Cli, rc: &ReviewContext, knobs: &Knobs, set: &Set, narrate: bool) -> Result<Option<Value>, String> {
     let Some(path) = &cli.review_key else { return Ok(None) };
     if rc.profile_source.is_some() {
@@ -66,11 +88,13 @@ pub fn identity(cli: &Cli, rc: &ReviewContext, knobs: &Knobs, set: &Set, narrate
         return Err("stale or invalid review key".into());
     }
     let hashes: BTreeMap<_, _> = key.files.into_iter().map(|(name, e)| (name, e.sha256)).collect();
-    let binaries: BTreeMap<_, _> = crate::prompt::EXECUTORS.into_iter().map(|name| (name, crate::exec::proc::binary(name))).collect();
+    let workdir = rc.workdir.to_str().ok_or("a keyed review requires a UTF-8 work directory")?;
+    let binaries: BTreeMap<_, _> =
+        crate::prompt::EXECUTORS.into_iter().map(|name| (name, executable_identity(name, &rc.workdir))).collect();
     Ok(Some(json!({
         "executors":binaries,
         "revision":key.revision,"inputs":hashes,"version":env!("CARGO_PKG_VERSION"),
-        "workdir":rc.workdir,"has_context":rc.context.is_some(),"prompts":set.provenance(),"knobs":knobs.report(),
+        "workdir":workdir,"has_context":rc.context.is_some(),"prompts":set.provenance(),"knobs":knobs.report(),
         "lenses":cli.lenses,"narrate":narrate,"preserve_api_key":cli.preserve_api_key,
         "retry_delay":cli.retry_delay,"min_confidence":cli.min_confidence,
         "no_verify":cli.no_verify,"no_dedupe":cli.no_dedupe,
@@ -113,7 +137,7 @@ pub fn load(cli: &Cli, rc: &ReviewContext, key: &Option<Value>) -> Result<Option
             if a.reused_from.is_empty() {
                 a.reused_from = name.clone()
             }
-            a.cost = Default::default();
+            a.cost = crate::finding::Cost { known_usd: Some(0.0), unknown: 0 };
             a.duration_ms = 0;
             a.tokens = 0;
             a.usage = Default::default();

@@ -35,7 +35,7 @@ pub(super) fn run(ctx: &Ctx<'_>) -> Result<Vec<Source>, String> {
             .iter()
             .map(|spec| {
                 let cached = ctx.cfg.reused.as_ref().and_then(|rep| {
-                    let stat = rep.sources.agents.iter().find(|a| a.name == spec.name && !a.degraded)?;
+                    let stat = crate::reuse::successful(rep, &spec.name)?;
                     let findings =
                         rep.findings.iter().filter(|f| f.sources.as_slice() == std::slice::from_ref(&spec.name)).cloned().collect();
                     Some(Source { spec: spec.clone(), stat: stat.clone(), findings, err: None })
@@ -211,7 +211,7 @@ impl From<String> for Fault {
 /// Output present settles it before the exit code is consulted: a watchdog kill reaps by signal, so a
 /// complete attempt can exit non-zero.
 pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<String, Fault> {
-    let res = result?;
+    let res = result?.checked()?;
     if let Some(out) = res.structured.filter(|s| !s.trim().is_empty()) {
         return Ok(out);
     }

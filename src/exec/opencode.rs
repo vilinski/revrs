@@ -89,7 +89,18 @@ impl Runner for Opencode {
             let mut handle = |line: &str| state.line(line, sink);
             let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|_| {});
             lines.finish(&mut handle);
-            out?
+            match out {
+                Ok(out) => out,
+                Err(error) if state.res.cost.known_usd.is_some() => {
+                    state.res.failure = Some(error);
+                    state.res.structured = None;
+                    if state.res.cost.unknown == 0 {
+                        state.res.cost.record(None);
+                    }
+                    return Ok(state.res);
+                }
+                Err(error) => return Err(error),
+            }
         };
         if out.exit_code != 0 {
             sink(EvKind::Finished, format!("exit {}", out.exit_code));
@@ -123,6 +134,7 @@ struct Stream {
     /// a JSON prefix ran to the end of its part unclosed, so the answer is incomplete
     cut: bool,
     answer_cut: bool,
+    step_open: bool,
 }
 
 impl Stream {
@@ -139,6 +151,9 @@ impl Stream {
         let part = |k: &str| ev.pointer(&format!("/part/{k}")).and_then(Value::as_str).unwrap_or("");
         match ev.get("type").and_then(Value::as_str).unwrap_or("") {
             "step_start" => {
+                // A step has an unknown price until we receive its finish event.
+                self.res.cost.record(None);
+                self.step_open = true;
                 // a step after the one that answered means the run went on
                 self.res.structured = None;
                 self.reset_step();
@@ -172,6 +187,9 @@ impl Stream {
                 sink(EvKind::Info, clamp(&text));
             }
             "step_finish" => {
+                if std::mem::take(&mut self.step_open) {
+                    self.res.cost.unknown -= 1;
+                }
                 self.res.cost.record(ev.pointer("/part/cost").and_then(Value::as_f64));
                 // each step reports its own usage and v2 sends no total, so the run is the sum
                 let n = |p: &str| ev.pointer(&format!("/part/tokens/{p}")).and_then(Value::as_u64).unwrap_or(0);

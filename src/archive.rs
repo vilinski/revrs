@@ -132,6 +132,11 @@ pub fn prior_rounds(task_dir: &Path) -> Result<Vec<PriorRound>, String> {
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| t.with_timezone(&chrono::Utc))
             .filter(|t| t.timestamp() > 0);
+        let started = started.or_else(|| {
+            let manifest: Value = serde_json::from_slice(&fs::read(dir.join(task::MANIFEST_FILE)).ok()?).ok()?;
+            let at = chrono::DateTime::parse_from_rfc3339(manifest["started_at"].as_str()?).ok()?;
+            (at.timestamp() > 0).then(|| at.with_timezone(&chrono::Utc))
+        });
         out.push(PriorRound { name, started, mtime, report });
     }
     out.sort_by_key(|r| r.started.map(std::time::SystemTime::from).unwrap_or(r.mtime));
