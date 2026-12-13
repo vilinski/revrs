@@ -46,6 +46,20 @@ impl Claude {
     }
 }
 
+/// Short review processes rarely reuse a prefix after five minutes.
+/// Respect explicit environment choices, including empty values.
+fn prompt_cache_env() -> Vec<(String, String)> {
+    const FORCE: &str = "FORCE_PROMPT_CACHING_5M";
+    let overrides = [
+        FORCE,
+        "CLAUDE_CODE_PROMPT_CACHE_TTL",
+        "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+        "ENABLE_PROMPT_CACHING_1H",
+        "ENABLE_PROMPT_CACHING_1H_BEDROCK",
+    ];
+    if overrides.iter().any(|key| std::env::var_os(key).is_some()) { vec![] } else { vec![(FORCE.into(), "1".into())] }
+}
+
 impl Runner for Claude {
     fn run(&self, mut req: Request<'_>, sink: Sink<'_>) -> Result<RunResult, String> {
         let mut prompt = req.prompt.to_string();
@@ -57,7 +71,7 @@ impl Runner for Claude {
         let spec = Spec {
             bin: "claude",
             argv: Self::args(&req),
-            env: vec![],
+            env: prompt_cache_env(),
             stdin: prompt,
             cancel: req.cancel,
             tee: req.raw.take(),

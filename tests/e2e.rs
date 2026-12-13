@@ -427,3 +427,48 @@ fn historical_find_replay_preserves_all_sites_and_unit_cost() {
     assert_eq!(row["usd_per_kept_finding"], 0.5172575 / 6.0);
     assert_eq!(row["stages"][0]["cost"], row["cost"]);
 }
+
+#[test]
+fn short_claude_runs_default_to_five_minutes_unless_the_caller_sets_a_ttl() {
+    let b = Bench::new("prompt-cache");
+    let clean = [
+        "FORCE_PROMPT_CACHING_5M",
+        "CLAUDE_CODE_PROMPT_CACHE_TTL",
+        "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+        "ENABLE_PROMPT_CACHING_1H",
+        "ENABLE_PROMPT_CACHING_1H_BEDROCK",
+    ];
+    for (index, setting) in std::iter::once(None).chain(clean.map(Some)).enumerate() {
+        let run = format!("round-{index}");
+        b.round(&run);
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake/claude");
+        let log = b.root.join(format!("cache-{index}.jsonl"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_revrs"));
+        command
+            .current_dir(b.root.join("repo"))
+            .arg("--config-dir")
+            .arg(b.root.join("cfg"))
+            .args(["--task", "pr-1", "--round", &run, "--profile", "focused", "--only", "claude"])
+            .env("REVRS_CLAUDE_BIN", fake)
+            .env("FAKE_LOG", &log);
+        for name in clean {
+            command.env_remove(name);
+        }
+        if let Some(name) = setting {
+            command.env(name, "0");
+        }
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(1), "{}", String::from_utf8_lossy(&result.stderr));
+        let calls = std::fs::read_to_string(log).unwrap();
+        assert_eq!(calls.lines().count(), 4);
+        for line in calls.lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let expected = match setting {
+                None => Some("1"),
+                Some("FORCE_PROMPT_CACHING_5M") => Some("0"),
+                _ => None,
+            };
+            assert_eq!(event["cache_5m"].as_str(), expected, "{setting:?}");
+        }
+    }
+}

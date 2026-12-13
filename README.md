@@ -233,6 +233,22 @@ built-in profiles are defaults to edit, not requirements.
 `REVRS_CLAUDE_BIN`, `REVRS_CODEX_BIN`, `REVRS_AGY_BIN`, `REVRS_OPENCODE_BIN` replace the binary
 started for an executor.
 
+### Claude prompt cache
+
+revrs requests a five-minute prompt cache for each Claude process with `FORCE_PROMPT_CACHING_5M=1`.
+The setting applies to find, dedupe, verification and retries.
+It leaves other executors and the parent shell unchanged.
+revrs preserves your choice if the environment contains any of these variables, even with an empty value.
+
+- `FORCE_PROMPT_CACHING_5M`
+- `CLAUDE_CODE_PROMPT_CACHE_TTL`
+- `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`
+- `ENABLE_PROMPT_CACHING_1H`
+- `ENABLE_PROMPT_CACHING_1H_BEDROCK`
+
+Check the Claude result event under `usage.cache_creation` for actual five-minute and one-hour writes.
+The provider and CLI determine the actual cache lifetime and charges.
+
 ## What a finding carries
 
 `id`, `file`, `line`, `severity`, `confidence`, `title`, `body`, `fix`, `sources` (the agents that

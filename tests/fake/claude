@@ -8,7 +8,7 @@ prompt = sys.stdin.read()
 log = os.environ.get("FAKE_LOG")
 if log:
     with open(log, "a") as f:
-        f.write(json.dumps({"bin": "claude", "args": args, "prompt_chars": len(prompt), "narration": "narrate what you are doing" in prompt}) + "\n")
+        f.write(json.dumps({"bin": "claude", "cache_5m": os.getenv("FORCE_PROMPT_CACHING_5M"), "args": args, "prompt_chars": len(prompt), "narration": "narrate what you are doing" in prompt}) + "\n")
 
 def emit(obj):
     print(json.dumps(obj), flush=True)
