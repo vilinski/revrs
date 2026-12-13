@@ -116,6 +116,7 @@ pub struct PriorRound {
     pub started: Option<chrono::DateTime<chrono::Utc>>,
     pub mtime: std::time::SystemTime,
     pub report: Option<Value>,
+    fallback_manifest: Option<Value>,
 }
 
 fn read_json(path: PathBuf) -> Option<Value> {
@@ -134,11 +135,10 @@ pub fn prior_rounds(task_dir: &Path) -> Result<Vec<PriorRound>, String> {
         let dir = task_dir.join(&name);
         let mtime = fs::metadata(&dir).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         let report = read_json(dir.join(task::FINDINGS_FILE));
-        let started = report
-            .as_ref()
-            .and_then(|r| start_time(&r["stats"]["started_at"]))
-            .or_else(|| start_time(&read_json(dir.join(task::MANIFEST_FILE))?["started_at"]));
-        out.push(PriorRound { name, started, mtime, report });
+        let started = report.as_ref().and_then(|r| start_time(&r["stats"]["started_at"]));
+        let fallback_manifest = if started.is_none() { read_json(dir.join(task::MANIFEST_FILE)) } else { None };
+        let started = started.or_else(|| start_time(&fallback_manifest.as_ref()?["started_at"]));
+        out.push(PriorRound { name, started, mtime, report, fallback_manifest });
     }
     out.sort_by_key(|r| r.started.map(std::time::SystemTime::from).unwrap_or(r.mtime));
     Ok(out)
@@ -306,7 +306,7 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
         for prior in prior_rounds(&dir)? {
             let name = prior.name;
             let rd = dir.join(&name);
-            let Some(manifest) = read_json(rd.join(task::MANIFEST_FILE)) else {
+            let Some(manifest) = prior.fallback_manifest.or_else(|| read_json(rd.join(task::MANIFEST_FILE))) else {
                 skipped.push(format!("{id}/{name}: manifest does not decode"));
                 continue;
             };
@@ -332,7 +332,8 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
             }
             // A missing expected stage means unknown. Do not silently substitute an earlier stage.
             let disabled = |name: &str| manifest.pointer(name).and_then(Value::as_bool) == Some(true);
-            let final_stage = if !disabled("/options/no_verify") {
+            let no_verify = disabled("/options/no_verify");
+            let final_stage = if !no_verify {
                 verified.as_ref()
             } else if !disabled("/options/no_dedupe") {
                 synth.as_ref()
@@ -342,19 +343,17 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
             let rows = final_stage.and_then(|v| v.get("findings")).and_then(Value::as_array);
             let kept = rows.map(|fs| fs.iter().filter(|f| !matches!(f["kind"].as_str(), Some("question" | "pre_existing"))).count());
             let verdict = |kind: &str| rows.map(|fs| fs.iter().filter(|f| f["verdict"] == kind).count());
-            let unverified = if disabled("/options/no_verify") { kept } else { verdict("unverified") };
+            let unverified = if no_verify { kept } else { verdict("unverified") };
             let usd = total_usd(&manifest);
-            let price = usd.zip(kept.filter(|n| *n > 0)).map(|(t, n)| t / n as f64);
+            let divisor = kept.filter(|n| *n > 0);
+            let price = usd.zip(divisor).map(|(t, n)| t / n as f64);
             let missing = manifest["degraded"].as_array().map(Vec::len);
             let recurring = prior
                 .report
                 .as_ref()
                 .and_then(|r| r["findings"].as_array())
                 .map(|fs| fs.iter().filter(|f| f["status"] == "recurring").count());
-            let per_kept = match (manifest.get("tokens").and_then(Value::as_u64), kept) {
-                (Some(t), Some(n)) if n > 0 => Value::from(t / n as u64),
-                _ => Value::Null,
-            };
+            let per_kept = manifest["tokens"].as_u64().zip(divisor).map(|(t, n)| t / n as u64);
             let mut row = json!({
                 "agents":manifest.get("agents"),
                 "cost":manifest.get("cost"),

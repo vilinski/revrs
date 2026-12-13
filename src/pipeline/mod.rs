@@ -341,9 +341,7 @@ fn stages(ctx: &Ctx<'_>) -> Result<Report, String> {
         let out = out?;
         (rep.findings, rep.open_questions, rep.pre_existing) = (out.findings, out.open_questions, out.pre_existing);
         rep.warnings.extend(out.warning);
-        rep.stats.cost.add(out.stage.cost);
-        rep.stats.tokens += out.stage.tokens;
-        rep.stats.stages.push(StageRun { name: "dedupe".into(), duration_ms: ms(at), ..out.stage });
+        rep.stats.add_stage(StageRun { name: "dedupe".into(), duration_ms: ms(at), ..out.stage });
         snapshot(task::DEDUPED_FILE, &rep);
     }
 
@@ -356,9 +354,7 @@ fn stages(ctx: &Ctx<'_>) -> Result<Report, String> {
         let stage = verify::run(ctx, &mut rep);
         canceled("verify")?;
         let stage = stage?;
-        rep.stats.cost.add(stage.cost);
-        rep.stats.tokens += stage.tokens;
-        rep.stats.stages.push(StageRun { name: "verify".into(), duration_ms: ms(at), ..stage });
+        rep.stats.add_stage(StageRun { name: "verify".into(), duration_ms: ms(at), ..stage });
         snapshot(task::VERIFIED_FILE, &rep);
     }
 

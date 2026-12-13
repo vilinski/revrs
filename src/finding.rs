@@ -202,11 +202,9 @@ impl Cost {
         self.unknown += other.unknown;
     }
     pub fn attempt(&mut self, result: &Result<crate::exec::RunResult, String>) {
-        let cost = result.as_ref().map(|r| r.cost).unwrap_or_default();
-        if cost.known_usd.is_none() && cost.unknown == 0 {
-            self.unknown += 1;
-        } else {
-            self.add(cost);
+        match result {
+            Ok(run) if run.cost.known_usd.is_some() || run.cost.unknown > 0 => self.add(run.cost),
+            _ => self.unknown += 1,
         }
     }
 }
@@ -291,6 +289,15 @@ pub struct Stats {
     pub duration_ms: i64,
     pub tokens: u64,
     pub stages: Vec<StageRun>,
+}
+
+impl Stats {
+    /// Find already charges each source. Later stages contribute their own totals.
+    pub fn add_stage(&mut self, stage: StageRun) {
+        self.cost.add(stage.cost);
+        self.tokens += stage.tokens;
+        self.stages.push(stage);
+    }
 }
 
 /// A finding the previous round reported and this one did not. Resolved only if this round's scope

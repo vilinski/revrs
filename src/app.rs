@@ -75,12 +75,13 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let profile = &profile;
     let roster = set.roster(profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let watched = std::io::stderr().is_terminal();
-    let full = match knobs.get("progress") {
+    // Full progress also asks the model to narrate its work.
+    let narrate = match knobs.get("progress") {
         "full" => true,
         "brief" => false,
         _ => watched,
     };
-    let key = crate::reuse::identity(cli, &rc, knobs, set, full)?;
+    let key = crate::reuse::identity(cli, &rc, knobs, set, narrate)?;
     let reused = crate::reuse::load(cli, &rc, &key)?;
     let cached = |name: &str| reused.as_ref().and_then(|r| crate::reuse::successful(r, name));
     let moves = roster
@@ -108,7 +109,6 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         arc.write(task::PROFILE_SNAPSHOT_FILE, &body)?;
     }
 
-    let narrate = full;
     let fleet = Fleet::new(
         Opts {
             idle_timeout: knobs.idle_timeout,
@@ -148,7 +148,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     };
 
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut progress = Progress::new(std::io::stderr(), full, watched, roster);
+    let mut progress = Progress::new(std::io::stderr(), narrate, watched, roster);
     let result = std::thread::scope(|s| {
         let renderer = s.spawn(|| progress.run(rx));
         let result = pipeline::run(&cfg, tx);
@@ -168,7 +168,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     arc.write(task::FINDINGS_FILE, rep.json().as_bytes())?;
     let mut record = manifest(&cfg, &rep);
     if let Some(identity) = key {
-        if crate::reuse::identity(cli, &rc, knobs, set, full)?.as_ref() != Some(&identity) {
+        if crate::reuse::identity(cli, &rc, knobs, set, narrate)?.as_ref() != Some(&identity) {
             return Err("review inputs changed during review".into());
         }
         let bytes = std::fs::read(arc.dir().join(task::FOUND_FILE)).map_err(|e| format!("read find snapshot: {e}"))?;

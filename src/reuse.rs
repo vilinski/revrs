@@ -50,16 +50,19 @@ pub fn digest(data: &[u8]) -> String {
 fn executable_identity(name: &str, workdir: &Path) -> Value {
     use std::os::unix::ffi::OsStrExt;
     let command = crate::exec::proc::binary(name);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let candidates = std::env::split_paths(&path).map(|dir| workdir.join(dir).join(&command));
-    let direct = command.contains('/');
-    let resolved = std::iter::once(workdir.join(&command)).filter(|_| direct).chain(candidates.filter(|_| !direct)).find_map(|file| {
+    let probe = |file: std::path::PathBuf| {
         let meta = fs::metadata(&file).ok()?;
         if !meta.is_file() || meta.mode() & 0o111 == 0 {
             return None;
         }
         Some(json!([digest(file.as_os_str().as_bytes()), meta.dev(), meta.ino(), meta.size(), meta.ctime(), meta.ctime_nsec()]))
-    });
+    };
+    let resolved = if command.contains('/') {
+        probe(workdir.join(&command))
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&path).find_map(|dir| probe(workdir.join(dir).join(&command)))
+    };
     json!({"command":command,"file":resolved})
 }
 
@@ -128,20 +131,18 @@ pub fn load(cli: &Cli, rc: &ReviewContext, key: &Option<Value>) -> Result<Option
     }
     let mut rep: Report = serde_json::from_slice(&bytes).map_err(|e| format!("decode find snapshot: {e}"))?;
     if rep.sources.degraded.is_empty()
-        || rep.sources.agents.iter().filter(|a| a.degraded).any(|a| !a.reason.starts_with(&format!("agent {} rate limited:", a.name)))
+        || rep.sources.agents.iter().any(|a| a.degraded && !a.reason.starts_with(&format!("agent {} rate limited:", a.name)))
     {
         return Err("reuse requires a round degraded only by quota limits".into());
     }
-    for a in &mut rep.sources.agents {
-        if !a.degraded {
-            if a.reused_from.is_empty() {
-                a.reused_from = name.clone()
-            }
-            a.cost = crate::finding::Cost { known_usd: Some(0.0), unknown: 0 };
-            a.duration_ms = 0;
-            a.tokens = 0;
-            a.usage = Default::default();
+    for a in rep.sources.agents.iter_mut().filter(|a| !a.degraded) {
+        if a.reused_from.is_empty() {
+            a.reused_from = name.clone()
         }
+        a.cost = crate::finding::Cost { known_usd: Some(0.0), unknown: 0 };
+        a.duration_ms = 0;
+        a.tokens = 0;
+        a.usage = Default::default();
     }
     Ok(Some(rep))
 }
