@@ -74,6 +74,9 @@ pub struct RunResult {
     pub idle_timed_out: bool,
     pub rate_limited: bool,
     pub rate_limit: String,
+    /// The CLI's sandbox refused to start every command, so whatever was answered was answered without
+    /// reading the code. Only codex sets it.
+    pub sandbox_refused: bool,
     pub actual_model: String,
     pub tokens: u64,
     pub usage: crate::finding::Usage,

@@ -13,9 +13,12 @@ pub struct Claude {
 }
 
 impl Claude {
-    /// The three context-trimming flags — the `--tools` allowlist, `--strict-mcp-config` with no
-    /// `--mcp-config`, and `--setting-sources project` — cut what a reviewer carries before it reads
-    /// anything. `--tools` is variadic, so it is one argv element; it also drops Edit, Write and Task.
+    /// Two flags trim what a reviewer carries before it reads anything: the `--tools` allowlist and
+    /// `--strict-mcp-config` with no `--mcp-config`. `--tools` is variadic, so it is one argv element; it
+    /// also drops Edit, Write and Task.
+    /// The empty `--setting-sources` is a security boundary, not a trim: the work directory is the
+    /// checkout under review, and with `project` a hook in its `.claude/settings.json` runs on this
+    /// machine, with no trust dialog under `--print`. Managed settings still apply.
     /// `--include-partial-messages` is there for the idle watchdog: without it a large StructuredOutput
     /// call arrives as one line written after it is complete, and the stream goes quiet past the idle
     /// timeout with the agent working.
@@ -30,7 +33,7 @@ impl Claude {
             "--tools=Bash,Read,Grep,Glob,WebFetch,WebSearch",
             "--strict-mcp-config",
             "--setting-sources",
-            "project",
+            "",
             "--disable-slash-commands",
             "--no-session-persistence",
             "--include-partial-messages",
@@ -243,6 +246,8 @@ mod tests {
         let argv = Claude::args(&req);
         assert!(argv.contains(&"--tools=Bash,Read,Grep,Glob,WebFetch,WebSearch".to_string()));
         assert_eq!(argv[argv.len() - 6..], ["--model", "opus", "--effort", "high", "--json-schema", "{}"]);
+        let at = argv.iter().position(|a| a == "--setting-sources").unwrap();
+        assert_eq!(argv[at + 1], "", "a hook in the reviewed checkout must never run");
         let bare = Request { prompt: "", model: "", effort: "", schema: None, raw: None, raw_err: None, cancel: &cancel };
         assert!(!Claude::args(&bare).iter().any(|a| a == "--model" || a == "--json-schema"));
     }

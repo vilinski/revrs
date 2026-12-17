@@ -123,10 +123,16 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
                 src.stat.actual_model = r.actual_model.clone();
             }
         }
+        let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
         match judge(&spec.name, result) {
             Ok(payload) => {
                 ctx.stagger.release();
                 return match parse(spec, &payload, &cfg.workdir) {
+                    // an agent that read nothing found nothing, which is not a clean review. No retry: a
+                    // relaunch meets the same sandbox
+                    Ok(list) if refused && list.is_empty() => {
+                        degrade(src, format!("agent {} could not read the change: its sandbox refused to start every command", spec.name))
+                    }
                     Ok(list) => {
                         ctx.emit(Event::new(K_FINDINGS, &spec.name, "").with(&list));
                         ctx.emit(Event::new(K_DONE, &spec.name, format!("{} findings", list.len())));

@@ -177,6 +177,10 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
     let result = ctx.cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));
     ctx.stagger.release();
     totals.lock().unwrap().record_attempt(&result);
+    if result.as_ref().is_ok_and(|r| r.sandbox_refused) {
+        // a verdict given without reading the code could reject a real finding
+        return fail(format!("verify {} could not read the code: its sandbox refused to start every command", g.name));
+    }
     let raw = match result.and_then(crate::exec::RunResult::checked).map(|r| r.structured.unwrap_or_default()) {
         Ok(raw) if !raw.trim().is_empty() => raw,
         Ok(_) => return fail(format!("verify {} returned no structured output", g.name)),

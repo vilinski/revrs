@@ -13,6 +13,14 @@ if os.environ.get("FAKE_CODEX_FAIL"):
           "https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 8:48 AM.", file=sys.stderr)
     sys.exit(1)
 print("OpenAI Codex v0.0.0\nmodel: gpt-fake\nsandbox: read-only\nsession id: 00000000-0000-0000-0000-000000000000", file=sys.stderr)
+refused = os.environ.get("FAKE_CODEX_REFUSED")
+if refused:
+    # codex inside another macOS sandbox: no command starts, and only the session rollout says so
+    day = os.path.join(os.environ["CODEX_HOME"], "sessions/2026/01/01")
+    os.makedirs(day, exist_ok=True)
+    with open(os.path.join(day, "rollout-x-00000000-0000-0000-0000-000000000000.jsonl"), "w") as f:
+        f.write(json.dumps({"type": "response_item", "payload": {"type": "function_call_output",
+                "output": "sandbox-exec: sandbox_apply: Operation not permitted\n"}}) + "\n")
 rows = [json.loads(l) for l in prompt.splitlines() if l.startswith('{"id":')]
 if '"verdicts"' in prompt:
     print(json.dumps({"verdicts": [{"id": r["id"], "verdict": "confirmed", "reason": "traced"} for r in rows]}))
@@ -30,5 +38,7 @@ answer = {"findings": [
     {"file": "src/lock.go", "line": 5, "evidence": "return err", "severity": "minor", "confidence": 50, "kind": "question",
      "title": "is the caller expected to retry?", "body": "unclear from the code", "fix": "", "lenses": ["adversarial"]},
 ]}
+if refused == "empty":
+    answer = {"findings": []}
 print("Here is the review.\n" + json.dumps(answer, indent=2) + "\n")
 print("tokens used\n4,321", file=sys.stderr)

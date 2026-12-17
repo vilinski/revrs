@@ -233,6 +233,27 @@ built-in profiles are defaults to edit, not requirements.
 `REVRS_CLAUDE_BIN`, `REVRS_CODEX_BIN`, `REVRS_AGY_BIN`, `REVRS_OPENCODE_BIN` replace the binary
 started for an executor.
 
+### Settings the agents do not load
+
+The reviewed checkout must not run code on your machine, and no file in it may loosen what an agent can do.
+
+- `claude` starts with an empty `--setting-sources`.
+  It loads neither your `settings.json` nor the `.claude/settings.json` of the checkout, whose hooks would otherwise run during the review.
+  Managed settings still apply.
+  To give the agents a setting, such as an `apiKeyHelper`, name a wrapper in `REVRS_CLAUDE_BIN` that runs `claude` with `--settings <file>`.
+  Keep the wrapper, the file and everything it names outside the checkout.
+- `codex` starts with `--ignore-rules` and `approval_policy=never`.
+  An `allow` rule in a `.rules` file can otherwise start a command outside the sandbox.
+  The installed codex must know `--ignore-rules` (checked with 0.178).
+- `opencode` skips the project configuration of the checkout.
+
+The `.revrs/` directory of the checkout is different: revrs does load it, and its prompts and settings steer the agents.
+Read it before you review a branch that you do not trust.
+
+A codex agent that runs inside another macOS sandbox can start no command and so reads no code.
+If it then reports nothing, revrs marks it degraded instead of counting a clean review.
+A codex verifier in that state leaves its findings `unverified`.
+
 ### Claude prompt cache
 
 revrs requests a five-minute prompt cache for each Claude process with `FORCE_PROMPT_CACHING_5M=1`.

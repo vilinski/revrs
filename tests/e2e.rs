@@ -192,6 +192,22 @@ fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
 }
 
 #[test]
+fn a_codex_whose_sandbox_refused_every_command_is_not_a_clean_review() {
+    let b = Bench::new("refused");
+    let home = b.root.join("codex-home");
+    let env = |mode: &'static str| [("FAKE_CODEX_REFUSED", mode), ("FAKE_CLAUDE_EMPTY", "1"), ("CODEX_HOME", home.to_str().unwrap())];
+    let (code, rep, err) = b.review("01", &[], &env("empty"));
+    assert_eq!(code, 3, "an empty answer from an agent that read nothing is not a clean round\n{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!(["adversarial"]));
+    assert!(err.contains("its sandbox refused to start every command") && !err.contains("retrying"), "{err}");
+    // what such an agent did report is kept, and a verifier in the same state judges nothing
+    let (_, rep, err) = b.review("02", &["--only", "codex"], &env("findings"));
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
+    assert!(!rep["findings"].as_array().unwrap().is_empty(), "{err}");
+    assert!(rep["findings"].as_array().unwrap().iter().all(|f| f["verdict"] == "unverified"), "{rep}");
+}
+
+#[test]
 fn only_moves_a_peer_onto_a_kept_executor_and_keeps_its_lens() {
     let b = Bench::new("only");
     let (code, rep, err) = b.review("01", &["--only", "claude"], &[("FAKE_CODEX_FAIL", "1")]);
