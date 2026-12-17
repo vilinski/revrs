@@ -8,8 +8,6 @@ Runs a structured multi-agent code review. It spawns and supervises `claude --pr
 `agy --print` and `opencode run` subprocesses and returns verified findings on stdout — built to be
 driven by a coding agent that then fixes what was found.
 
-Inspired by [umputun/revmux](https://github.com/umputun/revmux).
-
 ## How it works
 
 ```mermaid
