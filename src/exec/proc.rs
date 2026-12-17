@@ -354,24 +354,22 @@ mod tests {
     fn held_stdin_stays_open_until_the_answer() {
         let cancel = Cancel::new();
         let answered = AtomicBool::new(false);
-        // the second read ends only when stdin closes, so "closed" must come after "answer"
+        // the second read ends only when stdin closes, so "closed" must wait for the flag
         let mut spec = sh("read line; echo answer; read rest; echo closed", "ask\n", &cancel);
         spec.hold_stdin = Some(&answered);
         let t = Instant::now();
         let mut early = false;
-        let out = run(
-            &opts(0, 5000),
-            spec,
-            &Live::default(),
-            &mut |chunk| {
-                early |= chunk.ends_with(b"closed\n") && !answered.load(Ordering::SeqCst);
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
                 answered.store(true, Ordering::SeqCst);
-            },
-            &|_| {},
-        )
-        .unwrap();
+            });
+            let mut seen = |chunk: &[u8]| early |= chunk.ends_with(b"closed\n") && !answered.load(Ordering::SeqCst);
+            run(&opts(0, 5000), spec, &Live::default(), &mut seen, &|_| {}).unwrap()
+        });
         assert_eq!(out.raw, "answer\nclosed\n");
-        assert!(!early && t.elapsed() < Duration::from_secs(4));
+        assert!(!early, "stdin closed before the answer");
+        assert!(t.elapsed() < Duration::from_secs(4));
         // a process that ends without an answer does not wait for one
         let mut spec = sh("exit 0", "", &cancel);
         let never = AtomicBool::new(false);

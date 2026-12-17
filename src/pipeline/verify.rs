@@ -180,14 +180,16 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
     let result = ctx.cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));
     ctx.stagger.release();
     totals.lock().unwrap().record_attempt(&result);
-    if result.as_ref().is_ok_and(|r| r.sandbox_refused) {
+    let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
+    // a limit or a stall says more about what to do next than the sandbox does
+    let blind = refused && result.as_ref().is_ok_and(|r| !r.rate_limited && !r.idle_timed_out);
+    let who = format!("verify {}", g.name);
+    let result = result.and_then(crate::exec::RunResult::checked).map_err(|e| format!("{who}: {e}"));
+    let raw = match super::find::judge(&who, result) {
+        Ok(raw) if !refused => raw,
+        Err(f) if !blind => return fail(f.reason),
         // a verdict given without reading the code could reject a real finding
-        return fail(format!("verify {} could not read the code: its sandbox refused to start every command", g.name));
-    }
-    let raw = match result.and_then(crate::exec::RunResult::checked).map(|r| r.structured.unwrap_or_default()) {
-        Ok(raw) if !raw.trim().is_empty() => raw,
-        Ok(_) => return fail(format!("verify {} returned no structured output", g.name)),
-        Err(e) => return fail(format!("verify {}: {e}", g.name)),
+        _ => return fail(format!("{who} could not read the code: its sandbox refused to start every command")),
     };
     match apply(g, &raw) {
         Ok(out) => {

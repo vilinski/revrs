@@ -24,17 +24,39 @@ impl Bench {
     }
 
     fn cmd(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(args, env).output().unwrap()
+    }
+
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
-        Command::new(env!("CARGO_BIN_EXE_revrs"))
-            .current_dir(self.root.join("repo"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_revrs"));
+        cmd.current_dir(self.root.join("repo"))
             .args(["--config-dir", self.root.join("cfg").to_str().unwrap(), "--retry-delay", "0s"])
             .args(args)
             .env("REVRS_CLAUDE_BIN", fake.join("claude"))
             .env("REVRS_CODEX_BIN", fake.join("codex"))
             .env("FAKE_LOG", self.root.join("calls.jsonl"))
-            .envs(env.iter().copied())
-            .output()
-            .unwrap()
+            .envs(env.iter().copied());
+        cmd
+    }
+
+    /// The environment of a user who overrides no binary: only the fakes `names` are on PATH.
+    fn on_path<'a>(&self, names: &[&str], extra: &[(&'a str, &str)]) -> Vec<(&'a str, String)> {
+        let dir = self.root.join(format!("bin-{}", names.join("-")));
+        let _ = std::fs::create_dir(&dir);
+        for n in names {
+            let _ = std::os::unix::fs::symlink(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake").join(n), dir.join(n));
+        }
+        // an empty override is none, and an empty key is none: a real one must not change what is asked
+        let mut env: Vec<_> = ["REVRS_CLAUDE_BIN", "REVRS_CODEX_BIN", "CODEX_API_KEY"].map(|k| (k, String::new())).into();
+        env.push(("PATH", format!("{}:/usr/bin:/bin", dir.display())));
+        env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+        env
+    }
+
+    fn profile(&self, text: &str) {
+        std::fs::create_dir_all(self.root.join("cfg/profiles")).unwrap();
+        std::fs::write(self.root.join("cfg/profiles/focused.md"), text).unwrap();
     }
 
     fn review_key(&self, input: &Path, rev: &str) -> PathBuf {
@@ -637,22 +659,8 @@ fn keyed_retry_rejects_replaced_executable_and_invalid_workdir_text() {
 #[test]
 fn a_model_cli_that_cannot_work_stops_the_review_before_the_round_is_claimed() {
     let b = Bench::new("check");
-    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
-    let path = |names: &[&str]| {
-        let dir = b.root.join(format!("bin-{}", names.len()));
-        let _ = std::fs::create_dir(&dir);
-        for n in names {
-            let _ = std::os::unix::fs::symlink(fake.join(n), dir.join(n));
-        }
-        format!("{}:/usr/bin:/bin", dir.display())
-    };
-    let (both, claude) = (path(&["claude", "codex"]), path(&["claude"]));
-    // an empty override is none: the CLIs come from PATH, as they do for a user
-    let env = |path: &str, extra: &[(&'static str, &'static str)]| {
-        let mut env = vec![("REVRS_CLAUDE_BIN", String::new()), ("REVRS_CODEX_BIN", String::new()), ("PATH", path.to_string())];
-        env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
-        env
-    };
+    let (both, claude) = (["claude", "codex"], ["claude"]);
+    let env = |names: &[&str], extra: &[(&'static str, &'static str)]| b.on_path(names, extra);
     let run = |args: &[&str], env: &[(&str, String)]| {
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let out = b.cmd(args, &env);
@@ -705,4 +713,88 @@ fn a_model_cli_that_cannot_work_stops_the_review_before_the_round_is_claimed() {
     assert_eq!((code, &said["ready"], said["only"].as_array().unwrap().len()), (0, &Value::Bool(true), 0), "{out}");
     let codex = said["executors"].as_array().unwrap().iter().find(|e| e["executor"] == "codex").unwrap();
     assert_eq!((&codex["logged_in"], codex["limits"][0]["used_percent"].as_f64()), (&Value::Bool(true), Some(10.0)), "{out}");
+}
+
+#[test]
+fn a_round_that_cannot_start_is_not_called_unused() {
+    use std::os::fd::AsRawFd;
+    let b = Bench::new("taken");
+    let env = b.on_path(&["claude", "codex"], &[("FAKE_CODEX_CHECK", "limit")]);
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let refused = |round: &str| {
+        let out = b.cmd(&["--task", "pr-1", "--round", round, "--profile", "focused"], &env);
+        assert_eq!(out.status.code(), Some(2));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for round in ["free", "ran", "held", "broken"] {
+        b.round(round);
+    }
+    let dir = |round: &str| b.root.join("repo/.revrs/tasks/pr-1").join(round);
+    std::fs::write(dir("ran").join("manifest.json"), "{}").unwrap();
+    let marker = std::fs::File::create(dir("held").join("manifest.json")).unwrap();
+    assert_eq!(unsafe { libc::flock(marker.as_raw_fd(), libc::LOCK_EX) }, 0);
+    std::fs::write(dir("broken").join("manifest.json"), "").unwrap();
+    std::fs::write(dir("broken").join("events.jsonl"), "{}").unwrap();
+    for (round, reason) in [("ran", "has already run"), ("held", "is being written"), ("broken", "never came back")] {
+        let err = refused(round);
+        assert!(err.contains(reason) && !err.contains("unused"), "{round}: {err}");
+    }
+    assert!(refused("free").contains("Round free is still unused"));
+    assert!(!dir("free").join("manifest.json").exists());
+}
+
+#[test]
+fn an_interrupt_during_the_check_ends_the_run_and_leaves_the_round() {
+    let b = Bench::new("interrupt");
+    b.round("01");
+    let env = |extra| b.on_path(&["claude", "codex"], extra);
+    let run = |args: &[&str], env: &[(&str, String)]| {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut cmd = b.command(args, &env);
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        cmd.spawn().unwrap()
+    };
+    let review = ["--task", "pr-1", "--round", "01", "--profile", "focused"];
+    let asked = b.root.join("calls.jsonl.checks");
+    for args in [&review[..], &["check", "--profile", "focused"]] {
+        let _ = std::fs::remove_file(&asked);
+        let child = run(args, &env(&[("FAKE_CLAUDE_STALL", "1")]));
+        let t = std::time::Instant::now();
+        while !std::fs::read_to_string(&asked).is_ok_and(|s| s.contains("claude")) {
+            assert!(t.elapsed().as_secs() < 10, "claude was not asked");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0), "{args:?}: {err}");
+        assert!(err.contains("interrupt") && t.elapsed().as_secs() < 10, "{args:?}: {err}");
+    }
+    assert!(!b.root.join("repo/.revrs/tasks/pr-1/01/manifest.json").exists());
+    let out = run(&review, &env(&[])).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_dedupe_that_cannot_start_is_not_checked() {
+    let b = Bench::new("solo");
+    let agent = |name: &str| format!("  - {{name: {name}, lenses: [bugs]}}\n");
+    let check = |agents: &str| {
+        b.profile(&format!("---\nmodel: claude\nagents:\n{agents}stages: {{dedupe: codex}}\n---\n"));
+        let env = b.on_path(&["claude"], &[]);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        b.cmd(&["check", "--profile", "focused"], &env).status.code()
+    };
+    // one agent has nobody to agree with, so the CLI of the dedupe stage never starts
+    assert_eq!(check(&agent("bugs")), Some(0));
+    assert_eq!(check(&(agent("bugs") + &agent("peer"))), Some(2));
+}
+
+#[test]
+fn a_verifier_stopped_by_a_limit_says_so() {
+    let b = Bench::new("verify-limit");
+    b.profile("---\nmodel: claude\nagents:\n  - {name: bugs, lenses: [bugs], model: codex}\n---\n");
+    let (_, rep, err) = b.review("01", &[], &[("FAKE_CLAUDE_LIMIT", "1")]);
+    let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
+    assert!(warning.starts_with("verify src rate limited: "), "{warning}");
 }

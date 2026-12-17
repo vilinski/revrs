@@ -47,23 +47,7 @@ impl Archive {
                 hold(&f, dir)?;
                 Ok(f)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let m = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-                if !m.file_type().is_file() {
-                    return Err(format!("{} is not a regular file", path.display()));
-                }
-                if m.len() > 0 {
-                    return Err(format!(
-                        "round {} has already run, {} is in place: open a new round instead",
-                        dir.display(),
-                        task::MANIFEST_FILE
-                    ));
-                }
-                let f = OpenOptions::new().write(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-                hold(&f, dir)?;
-                task::check_reclaim(dir)?;
-                Ok(f)
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reclaim(dir),
             Err(e) => Err(format!("create {}: {e}", path.display())),
         }
     }
@@ -90,6 +74,31 @@ impl Archive {
         let mut f = self.writer(name)?;
         f.write_all(data).and_then(|_| f.flush()).map_err(|e| format!("write {name}: {e}"))
     }
+}
+
+/// Why the round in `dir` cannot be claimed now. It claims nothing, so a run that stops before its claim
+/// can ask.
+pub fn free(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir.join(task::MANIFEST_FILE)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => reclaim(dir).map(drop),
+    }
+}
+
+/// Holds a round whose marker exists, when the run that made the marker ended before it wrote anything.
+fn reclaim(dir: &Path) -> Result<File, String> {
+    let path = dir.join(task::MANIFEST_FILE);
+    let m = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !m.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if m.len() > 0 {
+        return Err(format!("round {} has already run, {} is in place: open a new round instead", dir.display(), task::MANIFEST_FILE));
+    }
+    let f = OpenOptions::new().write(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    hold(&f, dir)?;
+    task::check_reclaim(dir)?;
+    Ok(f)
 }
 
 /// Takes the exclusive lock the kernel drops when the holder dies, so a live run is distinguishable

@@ -68,10 +68,11 @@ fn dispatch(cli: &Cli) -> Result<i32, String> {
     review(cli, &knobs, &load()?)
 }
 
-/// Every runner this review would start: those of `roster`, and those of the stages that are not skipped.
-fn runners<'a>(cli: &Cli, set: &Set, profile: &Profile, roster: impl Iterator<Item = &'a AgentSpec>) -> Result<Vec<Runner>, String> {
-    let mut out: Vec<Runner> = roster.map(|a| a.runner.clone()).collect();
-    for (stage, skipped) in [("dedupe", cli.no_dedupe), ("verify", cli.no_verify)] {
+/// Every runner this review would start: those of `roster` without the `reused` agents, and those of the stages
+/// that can run. The findings of one agent have nothing to be grouped with, so its dedupe starts no CLI.
+fn runners(cli: &Cli, set: &Set, profile: &Profile, roster: &[AgentSpec], reused: impl Fn(&str) -> bool) -> Result<Vec<Runner>, String> {
+    let mut out: Vec<Runner> = roster.iter().filter(|a| !reused(&a.name)).map(|a| a.runner.clone()).collect();
+    for (stage, skipped) in [("dedupe", cli.no_dedupe || roster.len() < 2), ("verify", cli.no_verify)] {
         if !skipped {
             out.push(set.resolve_stage(profile, stage)?.1);
         }
@@ -90,8 +91,12 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
     let (profile, _) = authored.only(&list(&cli.only))?;
     let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
-    let runners = runners(cli, set, &profile, roster.iter())?;
-    let checked = check::executors(&runners, &cli::resolve_workdir(cli.workdir.as_deref())?, cli.preserve_api_key, &interruptible()?);
+    let runners = runners(cli, set, &profile, &roster, |_| false)?;
+    let cancel = interruptible()?;
+    let checked = check::executors(&runners, &cli::resolve_workdir(cli.workdir.as_deref())?, cli.preserve_api_key, &cancel);
+    if cancel.is_set() {
+        return Err(cancel.cause().into());
+    }
     let ready = checked.iter().all(|s| s.problem.is_none());
     print_json(&json!({"profile": profile.name, "ready": ready, "executors": checked, "only": able(authored, &checked)}))?;
     Ok(if ready { 0 } else { 2 })
@@ -137,7 +142,9 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let cancel = interruptible()?;
     // checked before the round is claimed, so the same round can start once the cause is gone
     if !cli.no_check {
-        let runners = runners(cli, set, profile, roster.iter().filter(|a| cached(&a.name).is_none()))?;
+        // a round that cannot be claimed says so itself: the message below calls the round unused
+        archive::free(&rc.task_dir.join(&round))?;
+        let runners = runners(cli, set, profile, &roster, |name| cached(name).is_some())?;
         let checked = check::executors(&runners, &rc.workdir, cli.preserve_api_key, &cancel);
         if cancel.is_set() {
             return Err(cancel.cause().into());

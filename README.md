@@ -250,7 +250,10 @@ If a CLI cannot work, the review does not start and the exit code is `2`.
 The message names the cause, the reset time of a limit, and the `--only` that works now.
 The round stays unused, so you can run the same round again.
 An answer that revrs does not understand does not stop the review.
-When `REVRS_CLAUDE_BIN` or another such variable names a wrapper, revrs only checks that the file exists and can run.
+revrs cannot see whether you pay for extra usage of `claude`, so a used-up limit stops the review.
+Pass `--no-check` to start it anyway.
+When `REVRS_CLAUDE_BIN` or another such variable is set, revrs only checks that the file exists and can run.
+This applies to each value other than the plain name of the CLI, also to the full path of the real CLI.
 With `CODEX_API_KEY`, revrs does not check the login and the limit of codex.
 
 ### Settings the agents do not load

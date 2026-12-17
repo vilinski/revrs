@@ -127,7 +127,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
         // a limit or a stall says more about what to do next than the sandbox does
         let blind = refused && result.as_ref().is_ok_and(|r| !r.rate_limited && !r.idle_timed_out);
         src.stat.sandbox_refused = refused;
-        match judge(&spec.name, result) {
+        match judge(&format!("agent {}", spec.name), result) {
             Ok(payload) => {
                 ctx.stagger.release();
                 return match parse(spec, &payload, &cfg.workdir) {
@@ -219,26 +219,26 @@ impl From<String> for Fault {
     }
 }
 
-/// Judges one attempt. `Ok` carries the payload the process delivered; `Err` is why it delivered none —
+/// Judges one attempt of `who`, an agent or a stage as a warning names it. `Ok` carries the payload the process delivered; `Err` is why it delivered none —
 /// a stall, a rate limit, a dead process, a transport error, or a clean exit carrying nothing. Every one of
 /// those but a rate limit is worth a retry: the limit that refused it still holds seconds later, and a
 /// usage limit holds for days. A stall is named first and retried, whatever limit text its output carried.
 /// Output present settles it before the exit code is consulted: a watchdog kill reaps by signal, so a
 /// complete attempt can exit non-zero.
-pub(super) fn judge(name: &str, result: Result<RunResult, String>) -> Result<String, Fault> {
+pub(super) fn judge(who: &str, result: Result<RunResult, String>) -> Result<String, Fault> {
     let res = result?.checked()?;
     if let Some(out) = res.structured.filter(|s| !s.trim().is_empty()) {
         return Ok(out);
     }
     let retry = res.idle_timed_out || !res.rate_limited;
     let reason = if res.idle_timed_out {
-        format!("agent {name} stalled")
+        format!("{who} stalled")
     } else if res.rate_limited {
-        format!("agent {name} rate limited: {}", res.rate_limit)
+        format!("{who} rate limited: {}", res.rate_limit)
     } else if res.exit_code != 0 {
-        format!("agent {name} exited {}", res.exit_code)
+        format!("{who} exited {}", res.exit_code)
     } else {
-        format!("agent {name} returned no structured output")
+        format!("{who} returned no structured output")
     };
     Err(Fault { reason, retry })
 }

@@ -87,7 +87,7 @@ fn status(name: &str, models: &[&str], workdir: &Path, preserve_api_key: bool, c
     let cli = Asked { bin: &bin, preserve_api_key, cancel };
     match name {
         "claude" => {
-            st.logged_in = claude_login(&cli.ask(&["auth", "status"]).out);
+            st.logged_in = claude_login(&cli.ask(&["--setting-sources", "", "auth", "status"]).out);
             if st.logged_in != Some(false) {
                 // no settings, no MCP servers and no session: the answer needs none of them
                 let usage =

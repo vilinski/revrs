@@ -32,29 +32,51 @@ Always review a pull request in a throwaway worktree, also when its branch is ch
 You create it and you remove it: revrs does neither.
 Start every `revrs` command from the checkout where you are, so that the round stays there when the worktree is gone.
 Set `--workdir "$wt"` on the run.
+The exception is a pull request that edits `.revrs/` while its branch is checked out here: see "The base worktree" below.
 
 ```bash
-git worktree list | grep "revrs-pr-<n>"     # left over from an earlier run: see "Remove the worktree" below
-base_branch=$(gh pr view <n> --json baseRefName -q .baseRefName)
-git fetch origin "$base_branch" && base_tip=$(git rev-parse FETCH_HEAD)
-git fetch origin "pull/<n>/head" && head=$(git rev-parse FETCH_HEAD)
-base=$(git merge-base "$base_tip" "$head")
-wt=$(mktemp -d)/revrs-pr-<n>
-git -c core.hooksPath=/dev/null worktree add --detach "$wt" "$head"
+git worktree list | grep -E '/revrs-pr-<n>(-base)? '     # left over from an earlier run: see "Remove the worktree" below
+repo=$(gh pr view <n> --json url -q '.url | sub("/pull/.*"; "")') &&
+base_branch=$(gh pr view <n> --json baseRefName -q .baseRefName) &&
+git fetch "$repo" "$base_branch" && base_tip=$(git rev-parse FETCH_HEAD) &&
+git fetch "$repo" "pull/<n>/head" && head=$(git rev-parse FETCH_HEAD) &&
+base=$(git merge-base "$base_tip" "$head") &&
+wt=$(mktemp -d)/revrs-pr-<n> &&
+git -c core.hooksPath=/dev/null worktree add --detach "$wt" "$head" &&
+echo "wt=$wt head=$head base=$base base_tip=$base_tip"
 ```
 
-The scope is `git diff $base $head`. `core.hooksPath` keeps a hook of the pull request from running at the checkout.
+If git cannot sign in at `$repo`, use the name of the remote that points to this repository instead.
+Shell variables can be gone in your next command: use the printed values there.
+The scope is `git diff $base $head`.
 If the rules of the user or the project name a place for worktrees, use that place and keep the name.
+
+**For a pull request that you do not trust, write each git command in `$wt` as `git -c core.hooksPath=/dev/null`**, also
+`commit` and `switch`, and the commands that you write into `$scope`. If the project sets `core.hooksPath` to a relative
+path, git takes the hooks from the worktree where it runs, and these are files of the pull request.
+
+**The base worktree.** If the pull request edits `.revrs/` and its branch is checked out here, make a second worktree of
+the base and start every `revrs` command there. `--tasks-dir` keeps the rounds in this checkout:
+
+```bash
+git -c core.hooksPath=/dev/null worktree add --detach "$(dirname "$wt")/revrs-pr-<n>-base" "$base_tip"
+echo "tasks=$PWD/.revrs/tasks"      # pass this path as --tasks-dir to every revrs command
+```
 
 Keep the worktree while you fix or loop. **Remove the worktree when the work on the pull request ends, also when the
 review failed or you stop early**:
 
 ```bash
 git -C "$wt" status --short; git -C "$wt" log --oneline "$head"..HEAD    # changes and commits that would be lost
-git worktree remove "$wt"
 ```
 
 If there are changes or commits that you made for the user, put them on a branch first and name the branch to the user.
+Only then remove the worktree, and the base worktree if you made one:
+
+```bash
+git worktree remove "$wt"
+```
+
 If only build output or other leftovers of the review are there, add `--force`.
 Remove only a worktree that this skill made. For one left over from an earlier run, look at its commits first.
 
@@ -206,8 +228,8 @@ For each finding you act on:
    class — and make a test tell the cases apart.
 4. Re-read the finding: fix the mechanism it names, not the example it used.
 
-Run tests and the linter, for an untrusted change only with the user's agreement. Commit locally; never push
-without being asked.
+Run tests and the linter, for an untrusted change only with the user's agreement. Commit locally, in the
+worktree of an untrusted pull request with the hooks off as section 1 says; never push without being asked.
 
 ## 5. Re-review
 
