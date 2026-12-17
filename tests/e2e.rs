@@ -206,13 +206,20 @@ fn a_codex_whose_sandbox_refused_every_command_is_not_a_clean_review() {
     assert!(!rep["findings"].as_array().unwrap().is_empty(), "{err}");
     assert!(rep["findings"].as_array().unwrap().iter().all(|f| f["verdict"] == "unverified"), "{rep}");
     // every list the caller reads names the agents that reported without reading the change
-    assert_eq!(rep["warnings"].as_array().unwrap().len(), 2, "{rep}");
-    assert!(rep["warnings"][0].as_str().unwrap().contains("could not read the change"), "{rep}");
+    let warnings: Vec<&str> = rep["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    assert_eq!(warnings.iter().filter(|w| w.contains("could not read the change")).count(), 2, "{rep}");
+    assert!(warnings.iter().any(|w| w.starts_with("verify ") && w.contains("could not read the code")), "{rep}");
     // one command that ran is proof of a working sandbox, whatever text its output quotes
     let (code, rep, err) = b.review("03", &[], &env("quoted"));
     assert_eq!(code, 0, "{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
     assert!(rep.get("warnings").is_none_or(|w| w.as_array().is_none_or(Vec::is_empty)), "{rep}");
+    // an agent that says so in prose met the same sandbox: a second launch would meet it again
+    let (code, rep, err) = b.review("04", &[], &env("prose"));
+    assert_eq!(code, 3, "{err}");
+    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "adversarial").unwrap().clone();
+    assert!(peer["reason"].as_str().unwrap().contains("could not read the change"), "{peer}");
+    assert!(!err.contains("retrying"), "{err}");
 }
 
 #[test]
@@ -232,6 +239,7 @@ fn a_checkout_cannot_loosen_the_codex_sandbox() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(2), "{err}");
         assert!(err.contains("codex-sandbox") && err.contains(loose) && err.contains("--codex-sandbox"), "{err}");
+        assert!(err.contains("remove") && !err.contains("cfg/config"), "the user config cannot outrank the checkout's: {err}");
         assert!(!b.root.join("calls.jsonl").exists(), "no agent started");
     }
     // the same value from the person who runs the review is their decision, and it wins over the checkout

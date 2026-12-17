@@ -238,14 +238,15 @@ The reviewed checkout must not run code on your machine, and no file in it may l
 - `claude` starts with an empty `--setting-sources`.
   It loads neither your `settings.json` nor the `.claude/settings.json` of the checkout, whose hooks would otherwise run during the review.
   By the Claude Code documentation this also leaves out `CLAUDE.md` and `.claude/rules/`.
-  Name the rules that the review must apply in `$PROFILE`.
+  Write the rules that the review must apply into `./.revrs/profile.md`, or for one round into its `input/profile.md`.
   Managed settings still apply.
   `claude` has no sandbox here: its reviewer has no tool that edits files, but its `Bash` runs with your rights.
   To give the agents a setting, such as an `apiKeyHelper`, name a wrapper in `REVRS_CLAUDE_BIN` that runs `claude` with `--settings <file>`.
   Keep the wrapper, the file and everything it names outside the checkout.
-- `codex` starts with `--ignore-user-config`, `--ignore-rules`, `--disable hooks` and `approval_policy=never`.
+- `codex` starts with `--ignore-user-config`, `--ignore-rules`, `--disable hooks`, `--disable apps` and `approval_policy=never`.
   MCP servers, hooks and commands that an `allow` rule names otherwise start outside the sandbox.
   In a project that you marked as trusted, the checkout can name them itself.
+  `--disable apps` keeps the connectors of your ChatGPT account away, for example to your mail or your files.
   The installed codex must know these flags (checked with 0.178).
   Your `config.toml` does not apply, but your login does.
   To give the agents a setting, such as a `model_provider`, name a wrapper in `REVRS_CODEX_BIN` that runs `codex -c <key>=<value> "$@"`.
@@ -257,12 +258,12 @@ The reviewed checkout must not run code on your machine, and no file in it may l
 The `.revrs/` directory of the checkout is different: revrs does load it, and its prompts and settings steer the agents.
 Read it before you review a branch that you do not trust.
 One setting is held back: `codex-sandbox` in `./.revrs/config` may only be `read-only`.
-Any other value there is an error, unless you pass `--codex-sandbox` yourself.
+Any other value there is an error until you remove the key or pass `--codex-sandbox` yourself.
 
 A codex agent that runs inside another macOS sandbox can start no command and so reads no code.
 If it then reports nothing, revrs marks it degraded instead of counting a clean review.
 If it reports findings, revrs keeps them and adds a warning to the report.
-A codex verifier in that state leaves its findings `unverified`.
+A codex verifier in that state leaves its findings `unverified`, and the report says why in `warnings`.
 revrs knows this state only by the message of macOS; on Linux it goes undetected.
 
 ### Claude prompt cache

@@ -41,6 +41,9 @@ answer = {"findings": [
     {"file": "src/lock.go", "line": 5, "evidence": "return err", "severity": "minor", "confidence": 50, "kind": "question",
      "title": "is the caller expected to retry?", "body": "unclear from the code", "fix": "", "lenses": ["adversarial"]},
 ]}
+if refused == "prose":
+    print("I could not run any command, so there is nothing to report.")
+    sys.exit(0)
 if refused in ("empty", "quoted"):
     answer = {"findings": []}
 print("Here is the review.\n" + json.dumps(answer, indent=2) + "\n")

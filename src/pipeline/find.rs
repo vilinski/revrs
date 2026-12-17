@@ -124,16 +124,15 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             }
         }
         let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
+        // a limit or a stall says more about what to do next than the sandbox does
+        let blind = refused && result.as_ref().is_ok_and(|r| !r.rate_limited && !r.idle_timed_out);
         src.stat.sandbox_refused = refused;
         match judge(&spec.name, result) {
             Ok(payload) => {
                 ctx.stagger.release();
                 return match parse(spec, &payload, &cfg.workdir) {
-                    // an agent that read nothing found nothing, which is not a clean review. No retry: a
-                    // relaunch meets the same sandbox
-                    Ok(list) if refused && list.is_empty() => {
-                        degrade(src, format!("agent {} could not read the change: its sandbox refused to start every command", spec.name))
-                    }
+                    // an agent that read nothing found nothing, which is not a clean review
+                    Ok(list) if refused && list.is_empty() => degrade(src, could_not_read(&spec.name)),
                     Ok(list) => {
                         ctx.emit(Event::new(K_FINDINGS, &spec.name, "").with(&list));
                         ctx.emit(Event::new(K_DONE, &spec.name, format!("{} findings", list.len())));
@@ -144,6 +143,11 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
                     // would only pay for the same answer again
                     Err(e) => degrade(src, e),
                 };
+            }
+            // no retry: a relaunch meets the same sandbox
+            Err(_) if blind => {
+                fault = could_not_read(&spec.name);
+                break;
             }
             Err(f) => {
                 fault = f.reason;
@@ -164,6 +168,10 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
     }
     ctx.stagger.release();
     degrade(src, fault)
+}
+
+fn could_not_read(name: &str) -> String {
+    format!("agent {name} could not read the change: its sandbox refused to start every command")
 }
 
 /// Waits out the retry delay, jittered up to twice its length so agents that failed together do not
@@ -303,10 +311,7 @@ pub(super) fn report(sources: &[Source]) -> Report {
         } else {
             rep.sources.reported += 1;
             if stat.sandbox_refused {
-                rep.warnings.push(format!(
-                    "agent {} could not read the change: its sandbox refused to start every command, so check its findings against the code",
-                    s.spec.name
-                ));
+                rep.warnings.push(format!("{}, so check its findings against the code", could_not_read(&s.spec.name)));
             }
             rep.findings.extend(s.findings.iter().cloned());
         }

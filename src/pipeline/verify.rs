@@ -105,7 +105,7 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
 
     let mut groups = group(&to_check, cfg.verify_groups);
     let mut stage = StageRun::default();
-    let mut judged: Vec<Vec<Finding>> = Vec::new();
+    let mut judged: Vec<(Vec<Finding>, Option<String>)> = Vec::new();
     if !groups.is_empty() {
         // resolved through the profile, not the set: a profile may override which binary verifies. A
         // prompt tree that does not compose is a config error every group would hit identically, so it
@@ -142,6 +142,8 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
         stage = StageRun { executor: runner.executor, model: runner.model, effort: runner.effort, ..totals.into_inner().unwrap() };
     }
 
+    let (judged, failed): (Vec<_>, Vec<_>) = judged.into_iter().unzip();
+    rep.warnings.extend(failed.into_iter().flatten());
     for f in judged.into_iter().flatten().chain(below.into_iter().map(unverified)) {
         match f.verdict.as_str() {
             REJECTED => rep.rejected.push(f),
@@ -154,12 +156,13 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
 }
 
 /// Runs one group. Verification is single-attempt: a verifier that fails leaves its group unverified
-/// rather than being relaunched, says so on the event channel, and never drops the findings it was given.
-fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, totals: &Mutex<StageRun>) -> Vec<Finding> {
+/// rather than being relaunched, never drops the findings it was given, and returns why it failed, since
+/// `unverified` alone does not tell the caller that the next round would fail the same way.
+fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, totals: &Mutex<StageRun>) -> (Vec<Finding>, Option<String>) {
     let agent = format!("verify {}", g.shown);
     let fail = |err: String| {
-        ctx.emit(Event::new(K_DEGRADED, &agent, err));
-        g.findings.iter().cloned().map(|f| Finding { verdict: UNVERIFIED.into(), ..f }).collect()
+        ctx.emit(Event::new(K_DEGRADED, &agent, err.clone()));
+        (g.findings.iter().cloned().map(|f| Finding { verdict: UNVERIFIED.into(), ..f }).collect(), Some(err))
     };
     if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
         return fail(e);
@@ -190,7 +193,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
         Ok(out) => {
             let kept: Vec<&Finding> = out.iter().filter(|f| f.verdict != REJECTED).collect();
             ctx.emit(Event::new(K_DONE, &agent, format!("{} of {} kept{}", kept.len(), g.findings.len(), adjusted(&g.findings, &kept))));
-            out
+            (out, None)
         }
         Err(e) => fail(e),
     }

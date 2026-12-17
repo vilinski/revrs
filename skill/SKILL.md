@@ -22,6 +22,9 @@ command on the branch or pull request of someone else:
   the base's rules apply, and set `--workdir` to the checkout of the change. The edit to `.revrs/` is then part of
   what you review.
 - Do not run the tests, the build or any script of the change until the user agrees, in any section of this skill.
+- Do not let `agy` run: revrs cannot keep it from loading the settings of the checkout. `revrs config` shows the
+  executors of a profile and its stages. If `agy` is one of them, pass `--only` with the others, also when you rerun
+  after a limit. If only `agy` is left, stop and tell the user.
 
 ```bash
 revrs config | jq '{profiles: [.profiles[] | {name, description}], tasks: .paths.tasks}'
@@ -58,7 +61,12 @@ If a strict limit applies, use isolation. Stop if you cannot enforce it.
 Unless the change is untrusted, run the project's tests and linter before the round and make sure they
 pass: every reviewer is told they did, and is told not to report what a compiler or linter would catch.
 When they did not run, write this in `$scope`: "No test, build or linter ran on this change. Ignore the
-statement that they passed, and report what a compiler or linter would catch."
+statement that they passed, and report what a compiler or linter would catch. Find it by reading: do not
+run the tests, the build, a linter or any script of the change."
+
+The `claude` reviewers do not load `CLAUDE.md` or `.claude/rules/`. Write the rules of the project that the review
+must apply into the `profile` path that `revrs new` prints. For an untrusted change, take them from the base.
+A round with its own profile does not inherit `.revrs/profile.md`: copy that text in first.
 
 ## 2. Run
 
@@ -169,7 +177,8 @@ when looping, every exclusion repeated) and run it with `--profile final` unless
 into code the review has not seen.
 
 Stop on the first of: exit `2`; exit `3` or a non-empty `degraded` that the limit rule in section 3
-does not cover (report the failure, not a verdict);
+does not cover (report the failure, not a verdict); a warning that an agent could not read the change or the code
+(treat it like `degraded`, also at `gating: 0`);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
 landing — name it); five rounds, not counting a limit rerun from section 3. A round in which you fixed a
 gating finding is never the clean exit; the confirming round is.

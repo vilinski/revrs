@@ -227,10 +227,9 @@ impl Knobs {
         // the project layer belongs to the checkout under review, which must not widen its own reviewer's reach
         if origins["codex-sandbox"] == "project" && values["codex-sandbox"] != "read-only" {
             return Err(format!(
-                "codex-sandbox = {} in {}: a checkout may not loosen the sandbox of its reviewers; pass --codex-sandbox or set it in {}",
+                "codex-sandbox = {} in {}: a checkout may not loosen the sandbox of its reviewers; remove the key there or pass --codex-sandbox",
                 values["codex-sandbox"],
-                project_dir.unwrap_or_default().join("config").display(),
-                user_dir.join("config").display()
+                project_dir.unwrap_or_default().join("config").display()
             ));
         }
         let dur = |name: &str| parse_duration(&values[name]).map_err(|e| format!("--{name}: {e}"));
