@@ -76,6 +76,7 @@ impl Runner for Claude {
             argv: Self::args(&req),
             env: prompt_cache_env(),
             stdin: prompt,
+            hold_stdin: None,
             cancel: req.cancel,
             tee: req.raw.take(),
             tee_err: req.raw_err.take(),

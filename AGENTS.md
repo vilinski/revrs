@@ -12,6 +12,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 |---|---|
 | `src/app.rs` | composition root: subcommands, one review, exit code |
 | `src/cli.rs` | flags, INI layering (flag > ./.revrs/config > user config > default), context resolution |
+| `src/check.rs` | what each CLI says about itself before a review: installed, signed in, usage limit |
 | `src/task.rs` | every layout name, name validation, `revrs new` |
 | `src/archive.rs` | the claimed round, prior-round inventory, stats, cleanup |
 | `src/prompt.rs` | three-layer prompt tree, `model:` grammar, composition |

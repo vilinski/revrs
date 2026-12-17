@@ -51,6 +51,9 @@ pub struct Cli {
     /// skip the verification stage
     #[arg(long, global = true)]
     pub no_verify: bool,
+    /// start without the check that every model CLI is installed, signed in and within its usage limit
+    #[arg(long, global = true)]
+    pub no_check: bool,
     /// pass ANTHROPIC_API_KEY to the model CLIs
     #[arg(long = "preserve-anthropic-api-key", global = true)]
     pub preserve_api_key: bool,
@@ -107,6 +110,8 @@ pub enum Cmd {
     },
     /// print the resolved configuration as JSON
     Config,
+    /// check that the model CLIs this review would start are installed, signed in and within their usage limit
+    Check,
     /// create a task round and print the paths its context goes in
     New,
     /// materialize the resolved prompt tree and a config template into ./.revrs/

@@ -61,6 +61,7 @@ impl Runner for Agy {
             argv: Self::args(&req),
             env: vec![],
             stdin: message,
+            hold_stdin: None,
             cancel: req.cancel,
             tee: req.raw.take(),
             tee_err: req.raw_err.take(),

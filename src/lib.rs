@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod archive;
+pub mod check;
 pub mod cli;
 pub mod exec;
 pub mod finding;

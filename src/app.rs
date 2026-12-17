@@ -5,12 +5,13 @@
 //! before any pipeline or archive exists, so there is no report for them to collide with.
 
 use crate::archive::{self, Archive};
+use crate::check;
 use crate::cli::{self, Cli, Cmd, Knobs};
 use crate::exec::{Fleet, Opts};
 use crate::finding::{Report, StageRun};
 use crate::pipeline;
 use crate::progress::Progress;
-use crate::prompt::{self, Compose, Set};
+use crate::prompt::{self, AgentSpec, Compose, Profile, Runner, Set};
 use crate::task;
 use crate::util::Cancel;
 use clap::Parser;
@@ -54,6 +55,7 @@ fn dispatch(cli: &Cli) -> Result<i32, String> {
     match cli.cmd {
         Some(Cmd::Init) => return print_json(&init(&load()?)?),
         Some(Cmd::Config) => return print_json(&catalog(cli, &knobs, &load()?)),
+        Some(Cmd::Check) => return check_only(cli, &knobs, &load()?),
         Some(Cmd::New) => {
             let (t, r) = (cli.task.as_deref().ok_or("--task is required")?, cli.round.as_deref().ok_or("--round is required")?);
             return print_json(&task::scaffold(tasks_dir, t, r)?);
@@ -64,6 +66,45 @@ fn dispatch(cli: &Cli) -> Result<i32, String> {
         None => {}
     }
     review(cli, &knobs, &load()?)
+}
+
+/// Every runner this review would start: those of `roster`, and those of the stages that are not skipped.
+fn runners<'a>(cli: &Cli, set: &Set, profile: &Profile, roster: impl Iterator<Item = &'a AgentSpec>) -> Result<Vec<Runner>, String> {
+    let mut out: Vec<Runner> = roster.map(|a| a.runner.clone()).collect();
+    for (stage, skipped) in [("dedupe", cli.no_dedupe), ("verify", cli.no_verify)] {
+        if !skipped {
+            out.push(set.resolve_stage(profile, stage)?.1);
+        }
+    }
+    Ok(out)
+}
+
+/// The executors of `checked` that can work, when some cannot and `--only` with the rest is a valid run.
+fn able(authored: &Profile, checked: &[check::Status]) -> Vec<String> {
+    let able: Vec<String> = checked.iter().filter(|s| s.problem.is_none()).map(|s| s.executor.clone()).collect();
+    if able.is_empty() || able.len() == checked.len() || authored.only(&able).is_err() { vec![] } else { able }
+}
+
+/// `revrs check`: what the check before a review finds, without the review.
+fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
+    let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
+    let (profile, _) = authored.only(&list(&cli.only))?;
+    let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
+    let runners = runners(cli, set, &profile, roster.iter())?;
+    let checked = check::executors(&runners, &cli::resolve_workdir(cli.workdir.as_deref())?, cli.preserve_api_key, &interruptible()?);
+    let ready = checked.iter().all(|s| s.problem.is_none());
+    print_json(&json!({"profile": profile.name, "ready": ready, "executors": checked, "only": able(authored, &checked)}))?;
+    Ok(if ready { 0 } else { 2 })
+}
+
+/// Children are started in their own sessions, so the terminal never signals them: an interrupt has to
+/// cancel the run, or every model CLI and everything it spawned keeps running unsupervised.
+fn interruptible() -> Result<Cancel, String> {
+    let cancel = Cancel::new();
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(sig, cancel.flag()).map_err(|e| format!("install signal handler: {e}"))?;
+    }
+    Ok(cancel)
 }
 
 fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
@@ -93,14 +134,25 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         .collect();
     // resolved before this round is claimed, so the round being written is never in its own inventory
     let prior = archive::prior_rounds(&rc.task_dir).map_err(|e| format!("read prior rounds: {e}"))?;
-    let arc = Archive::new(tasks_dir, &task_name, &round).map_err(|e| format!("open run archive: {e}"))?;
-
-    // children are started in their own sessions, so the terminal never signals them: an interrupt has
-    // to cancel the run, or every model CLI and everything it spawned keeps running unsupervised
-    let cancel = Cancel::new();
-    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        signal_hook::flag::register(sig, cancel.flag()).map_err(|e| format!("install signal handler: {e}"))?;
+    let cancel = interruptible()?;
+    // checked before the round is claimed, so the same round can start once the cause is gone
+    if !cli.no_check {
+        let runners = runners(cli, set, profile, roster.iter().filter(|a| cached(&a.name).is_none()))?;
+        let checked = check::executors(&runners, &rc.workdir, cli.preserve_api_key, &cancel);
+        if cancel.is_set() {
+            return Err(cancel.cause().into());
+        }
+        let problems: Vec<String> = checked.iter().filter_map(|s| s.problem.as_ref().map(|p| format!("{}: {p}", s.executor))).collect();
+        if !problems.is_empty() {
+            let only = able(authored, &checked);
+            let only = if only.is_empty() { String::new() } else { format!("with --only {}, or ", only.join(",")) };
+            return Err(format!(
+                "review not started: {}. Round {round} is still unused: run it again when this is solved, {only}with --no-check to start anyway",
+                problems.join("; ")
+            ));
+        }
     }
+    let arc = Archive::new(tasks_dir, &task_name, &round).map_err(|e| format!("open run archive: {e}"))?;
 
     // the snapshot is the first post-claim artifact; the bytes are copied so the archive holds what
     // calibrated this round even after the project file changes

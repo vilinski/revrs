@@ -1,0 +1,390 @@
+//! Asks the model CLIs of a review, before it starts, whether they can work: installed, signed in, usage
+//! limit not reached. Each is asked through a command of its own that calls no model and costs nothing.
+//!
+//! Only a definite "no" is a problem. A CLI that answers in a form not known here, or not at all, may
+//! well work, so the review finds out.
+
+use crate::exec::Opts;
+use crate::exec::proc::{self, Lines, Live, Spec};
+use crate::prompt::Runner;
+use crate::util::Cancel;
+use regex::Regex;
+use serde::Serialize;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// Per question. claude answers the slowest one in about three seconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// The limits are only on codex's app server: a handshake, then one request whose answer carries its id.
+const CODEX_LIMITS: &str = concat!(
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"revrs","title":"revrs","version":"0"}}}"#,
+    "\n",
+    r#"{"method":"initialized"}"#,
+    "\n",
+    r#"{"id":2,"method":"account/rateLimits/read"}"#,
+    "\n"
+);
+
+/// One usage window of an account.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Limit {
+    pub window: String,
+    pub used_percent: f64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub resets: String,
+}
+
+/// What one executor said about itself.
+#[derive(Debug, Default, Serialize)]
+pub struct Status {
+    pub executor: String,
+    pub command: String,
+    /// The file that would start, absent when there is none.
+    pub path: Option<String>,
+    /// Absent when the CLI did not say.
+    pub logged_in: Option<bool>,
+    pub limits: Vec<Limit>,
+    /// Why this executor cannot review now.
+    pub problem: Option<String>,
+}
+
+/// Asks every executor among `runners`, all at once.
+pub fn executors(runners: &[Runner], workdir: &Path, preserve_api_key: bool, cancel: &Cancel) -> Vec<Status> {
+    let mut names: Vec<&str> = Vec::new();
+    for r in runners {
+        if !names.contains(&r.executor.as_str()) {
+            names.push(&r.executor);
+        }
+    }
+    std::thread::scope(|s| {
+        let asked: Vec<_> = names
+            .into_iter()
+            .map(|name| {
+                let models: Vec<&str> = runners.iter().filter(|r| r.executor == name).map(|r| r.model.as_str()).collect();
+                s.spawn(move || status(name, &models, workdir, preserve_api_key, cancel))
+            })
+            .collect();
+        asked.into_iter().map(|h| h.join().expect("a check does not panic")).collect()
+    })
+}
+
+fn status(name: &str, models: &[&str], workdir: &Path, preserve_api_key: bool, cancel: &Cancel) -> Status {
+    let command = proc::binary(name);
+    let mut st = Status { executor: name.into(), command: command.clone(), ..Default::default() };
+    let Some(file) = proc::locate(&command, workdir) else {
+        st.problem = Some(format!("not installed: no executable file {command:?}"));
+        return st;
+    };
+    let bin = file.display().to_string();
+    st.path = Some(bin.clone());
+    // a wrapper can sign in and pay in its own way, which the CLI behind it does not know
+    if command != name {
+        return st;
+    }
+    let cli = Asked { bin: &bin, preserve_api_key, cancel };
+    match name {
+        "claude" => {
+            st.logged_in = claude_login(&cli.ask(&["auth", "status"]).out);
+            if st.logged_in != Some(false) {
+                // no settings, no MCP servers and no session: the answer needs none of them
+                let usage =
+                    ["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"];
+                st.limits = claude_limits(&cli.ask(&usage).out);
+                st.problem = claude_blocked(&st.limits, models);
+            }
+        }
+        // a key in this variable replaces the login and its limits, and `login status` does not mention it
+        "codex" if std::env::var_os("CODEX_API_KEY").is_some_and(|v| !v.is_empty()) => {}
+        "codex" => {
+            st.logged_in = codex_login(&cli.ask(&["login", "status"]));
+            if st.logged_in != Some(false) {
+                (st.limits, st.problem) = codex_limits(&cli.converse(&["app-server"], CODEX_LIMITS, is_codex_answer).out);
+            }
+        }
+        "agy" => (st.limits, st.problem) = agy_limits(&cli.ask(&["usage", "--json"]).out),
+        _ => {}
+    }
+    if st.logged_in == Some(false) {
+        st.problem = Some("not signed in".into());
+    }
+    st
+}
+
+#[derive(Debug, Default)]
+struct Answer {
+    out: String,
+    err: String,
+    exit_code: Option<i32>,
+}
+
+struct Asked<'a> {
+    bin: &'a str,
+    preserve_api_key: bool,
+    cancel: &'a Cancel,
+}
+
+impl Asked<'_> {
+    fn ask(&self, argv: &[&str]) -> Answer {
+        self.converse(argv, "", |_| true)
+    }
+
+    /// Runs one question with the supervision a reviewer gets. stdin stays open until a line of stdout
+    /// is `answered`. A failure is an answer that says nothing.
+    fn converse(&self, argv: &[&str], stdin: &str, answered: fn(&str) -> bool) -> Answer {
+        let opts = Opts {
+            idle_timeout: Duration::ZERO,
+            hard_timeout: ANSWER_TIMEOUT,
+            codex_sandbox: String::new(),
+            // outside every checkout, so no file of the change can take part in the answer
+            workdir: PathBuf::from("/"),
+            preserve_api_key: self.preserve_api_key,
+            narrate: false,
+        };
+        let done = AtomicBool::new(stdin.is_empty());
+        let err = Mutex::new(String::new());
+        let (mut out, mut lines) = (String::new(), Lines::default());
+        let mut line = |l: &str| {
+            out.push_str(l);
+            out.push('\n');
+            if answered(l) {
+                done.store(true, Ordering::SeqCst);
+            }
+        };
+        let spec = Spec {
+            bin: self.bin,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            env: vec![],
+            stdin: stdin.into(),
+            hold_stdin: Some(&done),
+            cancel: self.cancel,
+            tee: None,
+            tee_err: None,
+        };
+        let res = proc::run(&opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut line), &|l| {
+            let mut err = err.lock().unwrap();
+            err.push_str(l);
+            err.push('\n');
+        });
+        lines.finish(&mut line);
+        Answer { out, err: err.into_inner().unwrap(), exit_code: res.ok().map(|o| o.exit_code) }
+    }
+}
+
+fn reached(l: &Limit) -> String {
+    let resets = if l.resets.is_empty() { String::new() } else { format!(", resets {}", l.resets) };
+    format!("usage limit reached ({}){resets}", l.window)
+}
+
+/// The exhausted window that ends last: every CLI lists the shorter window first.
+fn exhausted(limits: &[Limit], counts: impl Fn(&Limit) -> bool) -> Option<&Limit> {
+    limits.iter().rfind(|l| l.used_percent >= 100.0 && counts(l))
+}
+
+/// Only for a plain Anthropic login: another provider brings its own credentials.
+fn claude_login(out: &str) -> Option<bool> {
+    let v: Value = serde_json::from_str(out).ok()?;
+    match v["loggedIn"].as_bool()? {
+        false if v["apiProvider"] != "firstParty" => None,
+        yes_or_no => Some(yes_or_no),
+    }
+}
+
+/// Reads lines such as `Current week (all models): 70% used · day 3 of 7 · resets Dec 22 at 4pm`. An
+/// account paid by key has none.
+fn claude_limits(out: &str) -> Vec<Limit> {
+    let re = Regex::new(r"(?m)^Current ([^:\n]+): (\d+(?:\.\d+)?)% used(?:.*?\bresets (.+))?$").unwrap();
+    let v: Value = serde_json::from_str(out).unwrap_or_default();
+    re.captures_iter(v["result"].as_str().unwrap_or_default())
+        .map(|c| Limit {
+            window: c[1].to_string(),
+            used_percent: c[2].parse().unwrap_or(0.0),
+            resets: c.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// A window for one model, such as `week (Fable)`, stops only a review that names that model.
+fn claude_blocked(limits: &[Limit], models: &[&str]) -> Option<String> {
+    exhausted(limits, |l| match l.window.split_once('(') {
+        Some((_, scope)) if !scope.starts_with("all models") => {
+            let model = scope.trim_end_matches(')').split(' ').next().unwrap_or_default().to_lowercase();
+            models.iter().any(|m| m.to_lowercase().contains(&model))
+        }
+        _ => true,
+    })
+    .map(reached)
+}
+
+fn codex_login(a: &Answer) -> Option<bool> {
+    match a.exit_code? {
+        0 => Some(true),
+        _ if a.out.contains("Not logged in") || a.err.contains("Not logged in") => Some(false),
+        _ => None,
+    }
+}
+
+fn is_codex_answer(line: &str) -> bool {
+    serde_json::from_str::<Value>(line).is_ok_and(|v| v["id"] == 2)
+}
+
+fn codex_limits(out: &str) -> (Vec<Limit>, Option<String>) {
+    let Some(answer) = out.lines().find(|l| is_codex_answer(l)).and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
+        return (vec![], None);
+    };
+    let (result, rates) = (&answer["result"], &answer["result"]["rateLimits"]);
+    let limits: Vec<Limit> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|w| {
+            let w = &rates[*w];
+            Some(Limit {
+                window: w["windowDurationMins"].as_i64().map(window).unwrap_or_default(),
+                used_percent: w["usedPercent"].as_f64()?,
+                resets: w["resetsAt"].as_i64().and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(local).unwrap_or_default(),
+            })
+        })
+        .collect();
+    let stopped = result["ordinaryUsageAllowed"] == false || rates["rateLimitReachedType"].is_string();
+    let paid = rates["credits"]["hasCredits"] == true || rates["credits"]["unlimited"] == true;
+    let problem = (stopped && !paid).then(|| exhausted(&limits, |_| true).map_or("usage limit reached".into(), reached));
+    (limits, problem)
+}
+
+/// One group per model family. The review stops only when none of them has anything left, since which
+/// group a model counts against is not in the answer.
+fn agy_limits(out: &str) -> (Vec<Limit>, Option<String>) {
+    let v: Value = serde_json::from_str(out).unwrap_or_default();
+    let groups: Vec<Vec<Limit>> = v
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|g| {
+            g["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| {
+                    Some(Limit {
+                        window: format!("{}, {}", g["name"].as_str().unwrap_or("all models"), b["window"].as_str().unwrap_or("window")),
+                        used_percent: ((1.0 - b["remaining_fraction"].as_f64()?) * 1000.0).round() / 10.0,
+                        resets: b["reset_time"]
+                            .as_str()
+                            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                            .map(|t| local(t.to_utc()))
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    let empty: Option<Vec<&Limit>> = groups.iter().map(|g| exhausted(g, |_| true)).collect();
+    let problem = empty.and_then(|e| e.first().map(|l| reached(l)));
+    (groups.into_iter().flatten().collect(), problem)
+}
+
+fn window(minutes: i64) -> String {
+    match minutes {
+        10080 => "week".into(),
+        m if m % 1440 == 0 => format!("{} days", m / 1440),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{m} minutes"),
+    }
+}
+
+fn local(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn usage(text: &str) -> Vec<Limit> {
+        claude_limits(&json!({"type": "result", "result": text}).to_string())
+    }
+
+    #[test]
+    fn claude_names_its_windows() {
+        let limits = usage(
+            "You are currently using your subscription\n\n\
+             Current session: 49% used · 27m of 5h · resets Dec 18 at 12:50am (Europe/Berlin)\n\
+             Current week (all models): 100% used · day 3 of 7 · resets Dec 22 at 4pm (Europe/Berlin)\n\
+             Current week (Fable): 43% used\n\n  64%  Run fewer sessions at once",
+        );
+        assert_eq!(limits.len(), 3, "{limits:?}");
+        assert_eq!(limits[0], Limit { window: "session".into(), used_percent: 49.0, resets: "Dec 18 at 12:50am (Europe/Berlin)".into() });
+        assert_eq!(limits[2].resets, "");
+        assert_eq!(
+            claude_blocked(&limits, &["sonnet"]).unwrap(),
+            "usage limit reached (week (all models)), resets Dec 22 at 4pm (Europe/Berlin)"
+        );
+        // an account paid by key, and an answer in another form, say nothing
+        assert!(usage("Total cost: $0.00").is_empty());
+        assert!(claude_limits("not json").is_empty() && claude_limits("{}").is_empty());
+    }
+
+    #[test]
+    fn a_window_of_one_model_stops_only_that_model() {
+        let limits = usage("Current session: 10% used\nCurrent week (all models): 70% used\nCurrent week (Fable): 100% used");
+        assert_eq!(claude_blocked(&limits, &["sonnet", ""]), None);
+        assert!(claude_blocked(&limits, &["sonnet", "claude-fable-5-2"]).unwrap().contains("Fable"));
+        assert!(claude_blocked(&usage("Current week (Sonnet only): 100% used"), &["sonnet"]).is_some());
+    }
+
+    #[test]
+    fn a_login_is_denied_only_where_the_cli_can_know() {
+        assert_eq!(claude_login(r#"{"loggedIn":true,"apiProvider":"bedrock"}"#), Some(true));
+        assert_eq!(claude_login(r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#), Some(false));
+        assert_eq!(claude_login(r#"{"loggedIn":false,"apiProvider":"vertex"}"#), None);
+        assert_eq!(claude_login("error: unknown command"), None);
+        let said = |code, err: &str| codex_login(&Answer { err: err.into(), exit_code: code, ..Default::default() });
+        assert_eq!(said(Some(0), "Logged in using ChatGPT"), Some(true));
+        assert_eq!(said(Some(1), "Not logged in"), Some(false));
+        assert_eq!(said(Some(2), "unrecognized subcommand"), None);
+        assert_eq!(said(None, "Not logged in"), None);
+    }
+
+    #[test]
+    fn codex_stops_at_its_limit_unless_credits_pay() {
+        let answer = |allowed: bool, credits: bool| {
+            let rates = json!({
+                "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1797500000},
+                "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1797656437},
+                "credits": {"hasCredits": credits, "unlimited": false},
+                "rateLimitReachedType": if allowed { Value::Null } else { json!("rate_limit_reached") },
+            });
+            format!(
+                "{}\n{}\n",
+                json!({"id": 1, "result": {}}),
+                json!({"id": 2, "result": {"ordinaryUsageAllowed": allowed, "rateLimits": rates}})
+            )
+        };
+        let (limits, problem) = codex_limits(&answer(false, false));
+        assert_eq!((limits[0].window.as_str(), limits[1].window.as_str()), ("5 hours", "week"));
+        assert!(problem.unwrap().starts_with("usage limit reached (week), resets 2026-12-"));
+        assert_eq!(codex_limits(&answer(false, true)).1, None);
+        assert_eq!(codex_limits(&answer(true, false)).1, None);
+        assert_eq!(codex_limits(r#"{"error":{"code":-32600},"id":2}"#), (vec![], None));
+        assert_eq!(codex_limits(""), (vec![], None));
+    }
+
+    #[test]
+    fn agy_stops_when_no_group_has_anything_left() {
+        let answer = |left: &[f64]| {
+            let groups: Vec<Value> = left
+                .iter()
+                .map(|f| json!({"name": "G", "buckets": [{"window": "weekly", "remaining_fraction": f, "reset_time": "2026-12-20T10:00:00Z"}]}))
+                .collect();
+            json!({"command": {"data": {"groups": groups}}}).to_string()
+        };
+        let (limits, problem) = agy_limits(&answer(&[0.0, 0.96]));
+        assert_eq!((limits[0].used_percent, limits[1].used_percent, problem), (100.0, 4.0, None));
+        assert!(agy_limits(&answer(&[0.0])).1.unwrap().starts_with("usage limit reached (G, weekly), resets 2026-12-20"));
+        assert_eq!(agy_limits(&answer(&[])), (vec![], None));
+        assert_eq!(agy_limits("Error: unknown command"), (vec![], None));
+    }
+}

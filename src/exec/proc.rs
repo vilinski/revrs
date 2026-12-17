@@ -4,7 +4,9 @@
 use super::Opts;
 use crate::util::Cancel;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -16,6 +18,7 @@ const MAX_LINE_BYTES: usize = 8 << 20;
 /// How long a process group gets between SIGTERM and SIGKILL. A normal exit never pays it.
 const KILL_GRACE: Duration = Duration::from_millis(200);
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+const HOLD_INTERVAL: Duration = Duration::from_millis(20);
 
 const STOP_IDLE: u8 = 1;
 const STOP_HARD: u8 = 2;
@@ -51,6 +54,9 @@ pub struct Spec<'a> {
     /// Appended to the scrubbed environment, for a CLI whose per-run settings travel there.
     pub env: Vec<(String, String)>,
     pub stdin: String,
+    /// Keeps stdin open after `stdin` was written until the flag is set, for a process that stops at its
+    /// end before it has answered. `None` closes it at once.
+    pub hold_stdin: Option<&'a AtomicBool>,
     pub cancel: &'a Cancel,
     pub tee: Option<Box<dyn Write + Send>>,
     /// The verbatim stderr, line by line as it arrives. Separate from `tee`: stdout comes in chunks that
@@ -69,6 +75,16 @@ pub struct Outcome {
 /// override is how a wrapper that adds `--settings` is slotted in, and how tests avoid a real model.
 pub fn binary(name: &str) -> String {
     std::env::var(format!("REVRS_{}_BIN", name.to_uppercase())).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| name.into())
+}
+
+/// The file a start of `command` in `workdir` finds: a path as it is, a bare name over PATH.
+pub fn locate(command: &str, workdir: &Path) -> Option<PathBuf> {
+    let executable = |file: &PathBuf| std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if command.contains('/') {
+        return Some(workdir.join(command)).filter(executable);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).map(|dir| workdir.join(dir).join(command)).find(executable)
 }
 
 /// Runs one supervised process to completion. `on_stdout` sees every chunk after it was teed;
@@ -118,6 +134,9 @@ pub fn run(
         s.spawn(|| {
             if let Some(mut w) = stdin.take() {
                 let _ = w.write_all(prompt.as_bytes());
+                while spec.hold_stdin.is_some_and(|answered| !answered.load(Ordering::SeqCst)) && !done.load(Ordering::SeqCst) {
+                    std::thread::sleep(HOLD_INTERVAL);
+                }
             }
         });
         let err_reader = s.spawn(move || {
@@ -276,7 +295,6 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::Mutex;
 
     fn opts(idle_ms: u64, hard_ms: u64) -> Opts {
@@ -291,7 +309,16 @@ mod tests {
     }
 
     fn sh<'a>(script: &str, stdin: &str, cancel: &'a Cancel) -> Spec<'a> {
-        Spec { bin: "sh", argv: vec!["-c".into(), script.into()], env: vec![], stdin: stdin.into(), cancel, tee: None, tee_err: None }
+        Spec {
+            bin: "sh",
+            argv: vec!["-c".into(), script.into()],
+            env: vec![],
+            stdin: stdin.into(),
+            hold_stdin: None,
+            cancel,
+            tee: None,
+            tee_err: None,
+        }
     }
 
     #[test]
@@ -321,6 +348,35 @@ mod tests {
         assert_eq!(out.len(), 200_000);
         assert_eq!(*errs.lock().unwrap(), vec!["oops"]);
         assert!(!res.idle_timed_out);
+    }
+
+    #[test]
+    fn held_stdin_stays_open_until_the_answer() {
+        let cancel = Cancel::new();
+        let answered = AtomicBool::new(false);
+        // the second read ends only when stdin closes, so "closed" must come after "answer"
+        let mut spec = sh("read line; echo answer; read rest; echo closed", "ask\n", &cancel);
+        spec.hold_stdin = Some(&answered);
+        let t = Instant::now();
+        let mut early = false;
+        let out = run(
+            &opts(0, 5000),
+            spec,
+            &Live::default(),
+            &mut |chunk| {
+                early |= chunk.ends_with(b"closed\n") && !answered.load(Ordering::SeqCst);
+                answered.store(true, Ordering::SeqCst);
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(out.raw, "answer\nclosed\n");
+        assert!(!early && t.elapsed() < Duration::from_secs(4));
+        // a process that ends without an answer does not wait for one
+        let mut spec = sh("exit 0", "", &cancel);
+        let never = AtomicBool::new(false);
+        spec.hold_stdin = Some(&never);
+        assert_eq!(run(&opts(0, 5000), spec, &Live::default(), &mut |_| {}, &|_| {}).unwrap().exit_code, 0);
     }
 
     /// A shared buffer a test can read back after the run has taken ownership of the writer.

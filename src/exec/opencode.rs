@@ -81,6 +81,7 @@ impl Runner for Opencode {
             argv: Self::args(&req),
             env: env(),
             stdin: prompt,
+            hold_stdin: None,
             cancel: req.cancel,
             tee: req.raw.take(),
             tee_err: req.raw_err.take(),

@@ -26,6 +26,40 @@ command on the branch or pull request of someone else:
   executors of a profile and its stages. If `agy` is one of them, pass `--only` with the others, also when you rerun
   after a limit. If only `agy` is left, stop and tell the user.
 
+### A pull request gets its own worktree
+
+Always review a pull request in a throwaway worktree, also when its branch is checked out here.
+You create it and you remove it: revrs does neither.
+Start every `revrs` command from the checkout where you are, so that the round stays there when the worktree is gone.
+Set `--workdir "$wt"` on the run.
+
+```bash
+git worktree list | grep "revrs-pr-<n>"     # left over from an earlier run: see "Remove the worktree" below
+base_branch=$(gh pr view <n> --json baseRefName -q .baseRefName)
+git fetch origin "$base_branch" && base_tip=$(git rev-parse FETCH_HEAD)
+git fetch origin "pull/<n>/head" && head=$(git rev-parse FETCH_HEAD)
+base=$(git merge-base "$base_tip" "$head")
+wt=$(mktemp -d)/revrs-pr-<n>
+git -c core.hooksPath=/dev/null worktree add --detach "$wt" "$head"
+```
+
+The scope is `git diff $base $head`. `core.hooksPath` keeps a hook of the pull request from running at the checkout.
+If the rules of the user or the project name a place for worktrees, use that place and keep the name.
+
+Keep the worktree while you fix or loop. **Remove the worktree when the work on the pull request ends, also when the
+review failed or you stop early**:
+
+```bash
+git -C "$wt" status --short; git -C "$wt" log --oneline "$head"..HEAD    # changes and commits that would be lost
+git worktree remove "$wt"
+```
+
+If there are changes or commits that you made for the user, put them on a branch first and name the branch to the user.
+If only build output or other leftovers of the review are there, add `--force`.
+Remove only a worktree that this skill made. For one left over from an earlier run, look at its commits first.
+
+### Write the context
+
 ```bash
 revrs config | jq '{profiles: [.profiles[] | {name, description}], tasks: .paths.tasks}'
 ```
@@ -89,6 +123,16 @@ revrs --task <id> --round <round> --profile <p> --format compact --fail-on major
   > /tmp/revrs-<id>-<round>.json 2> /tmp/revrs-<id>-<round>.log
 echo "exit=$?"
 ```
+
+revrs first checks that each CLI it needs is installed, signed in and within its usage limit. If one is not, the log
+ends with `review not started`, the exit code is `2` and the round is still unused. Run the **same** round again:
+
+- **A usage limit**: decide as section 3 says for a reviewer stopped by a limit, with the `--only` that the message names.
+  Leave out `agy` for an untrusted change. `--no-check` is for a user who pays for extra usage: never choose it yourself.
+- **Not installed or not signed in**: tell the user what to install or where to sign in. When nobody can answer, use
+  the `--only` that the message names and say so in the report.
+
+`revrs check --profile <p>` gives the same answer as JSON without a review, with the used share of each limit.
 
 A review takes minutes; run it in the background if your harness allows and read the log only if it
 fails. Only the caller selects the profile. Consider risk before size.
@@ -176,8 +220,8 @@ Open the next round on the same task with its own scope (the cumulative diff fro
 when looping, every exclusion repeated) and run it with `--profile final` unless the fixes spilled
 into code the review has not seen.
 
-Stop on the first of: exit `2`; exit `3` or a non-empty `degraded` that the limit rule in section 3
-does not cover (report the failure, not a verdict); a warning that an agent could not read the change or the code
+Stop on the first of: exit `2`, except a review that did not start because of a CLI (section 2 says what to do);
+exit `3` or a non-empty `degraded` that the limit rule in section 3 does not cover (report the failure, not a verdict); a warning that an agent could not read the change or the code
 (treat it like `degraded`, also at `gating: 0`);
 `gating: 0`; a gating finding marked `recurring` while the gating count did not drop (the fix is not
 landing — name it); five rounds, not counting a limit rerun from section 3. A round in which you fixed a

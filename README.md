@@ -171,6 +171,7 @@ finding `new` or `recurring`.
 | `--min-confidence` | `0` | drop findings below this confidence |
 | `--verify-floor` | `none` | findings below this severity skip verification and are reported `unverified` |
 | `--no-dedupe`, `--no-verify` | off | skip a stage |
+| `--no-check` | off | start although a CLI is missing, signed out or at its usage limit, for example when extra usage pays |
 | `--progress` | `auto` | `full` or `brief` stderr log; `auto` is brief unless stderr is a terminal. `full` also asks agents to narrate |
 | `--idle-timeout`, `--hard-timeout` | `2m`, `20m` | per-attempt watchdogs |
 | `--max-parallel`, `--verify-groups` | `6`, `6` | how many agents run at once, and how many verifiers a round may start |
@@ -192,7 +193,7 @@ Lenses: `bugs`, `intent`, `conventions`, `quality`, `docs`, `tests`, `comments`,
 `security`, `fixes`.
 
 Subcommands print JSON and start no review: `config` (everything that resolved — knobs, profiles,
-lenses, tasks), `new`, `init`, `stats`, `cleanup`.
+lenses, tasks), `check`, `new`, `init`, `stats`, `cleanup`.
 
 Knobs layer as flag, then `./.revrs/config`, then `~/.config/revrs/config`.
 
@@ -224,12 +225,33 @@ stages:
 ```
 
 The binaries are `claude`, `codex`, `agy` and `opencode`; whatever a profile names must be installed
-and signed in. `opencode` fronts any provider it is configured for, which is how a model without a
+and signed in. [A check](#the-check-before-a-review) tells you before the review starts.
+`opencode` fronts any provider it is configured for, which is how a model without a
 CLI of its own — Qwen, DeepSeek, a local Ollama model — joins a roster. The model names in the
 built-in profiles are defaults to edit, not requirements.
 
 `REVRS_CLAUDE_BIN`, `REVRS_CODEX_BIN`, `REVRS_AGY_BIN`, `REVRS_OPENCODE_BIN` replace the binary
 started for an executor.
+
+### The check before a review
+
+Before a review starts, revrs asks each CLI that the review would use whether it can work.
+It calls no model for this, so the check costs nothing and takes a few seconds.
+`revrs check` does the same without a review and takes the same `--profile`, `--only` and `--lenses`.
+
+| CLI | installed | signed in | usage limit |
+|---|---|---|---|
+| `claude` | yes | yes | yes |
+| `codex` | yes | yes | yes |
+| `agy` | yes | no | yes |
+| `opencode` | yes | no | no |
+
+If a CLI cannot work, the review does not start and the exit code is `2`.
+The message names the cause, the reset time of a limit, and the `--only` that works now.
+The round stays unused, so you can run the same round again.
+An answer that revrs does not understand does not stop the review.
+When `REVRS_CLAUDE_BIN` or another such variable names a wrapper, revrs only checks that the file exists and can run.
+With `CODEX_API_KEY`, revrs does not check the login and the limit of codex.
 
 ### Settings the agents do not load
 

@@ -633,3 +633,76 @@ fn keyed_retry_rejects_replaced_executable_and_invalid_workdir_text() {
     let changed = run("02", &b.root).unwrap();
     assert_eq!(changed.status.code(), Some(2), "{}", String::from_utf8_lossy(&changed.stderr));
 }
+
+#[test]
+fn a_model_cli_that_cannot_work_stops_the_review_before_the_round_is_claimed() {
+    let b = Bench::new("check");
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake");
+    let path = |names: &[&str]| {
+        let dir = b.root.join(format!("bin-{}", names.len()));
+        let _ = std::fs::create_dir(&dir);
+        for n in names {
+            let _ = std::os::unix::fs::symlink(fake.join(n), dir.join(n));
+        }
+        format!("{}:/usr/bin:/bin", dir.display())
+    };
+    let (both, claude) = (path(&["claude", "codex"]), path(&["claude"]));
+    // an empty override is none: the CLIs come from PATH, as they do for a user
+    let env = |path: &str, extra: &[(&'static str, &'static str)]| {
+        let mut env = vec![("REVRS_CLAUDE_BIN", String::new()), ("REVRS_CODEX_BIN", String::new()), ("PATH", path.to_string())];
+        env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
+        env
+    };
+    let run = |args: &[&str], env: &[(&str, String)]| {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = b.cmd(args, &env);
+        (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let review = ["--task", "pr-1", "--round", "01", "--profile", "focused"];
+    b.round("01");
+    for (env, reason, rest) in [
+        (env(&claude, &[]), "codex: not installed", "--only claude"),
+        (env(&both, &[("FAKE_CODEX_CHECK", "logged-out")]), "codex: not signed in", "--only claude"),
+        (env(&both, &[("FAKE_CODEX_CHECK", "limit")]), "codex: usage limit reached (week), resets 2026-12-", "--only claude"),
+        (env(&both, &[("FAKE_CLAUDE_LOGGED_OUT", "1")]), "claude: not signed in", "--only codex"),
+        (
+            env(&both, &[("FAKE_CLAUDE_WEEK", "100")]),
+            "claude: usage limit reached (week (all models)), resets Dec 22 at 4pm",
+            "--only codex",
+        ),
+    ] {
+        let (code, out, err) = run(&review, &env);
+        assert_eq!(code, 2, "{err}");
+        assert!(out.is_empty() && err.contains(reason) && err.contains(rest) && err.contains("--no-check"), "{err}");
+        let (code, out, _) = run(&["check", "--profile", "focused"], &env);
+        let said: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((code, &said["ready"]), (2, &Value::Bool(false)), "{out}");
+        assert_eq!(said["only"][0], rest.trim_start_matches("--only "), "{out}");
+    }
+    let nothing_left = env(&claude, &[("FAKE_CLAUDE_LOGGED_OUT", "1")]);
+    let (code, _, err) = run(&review, &nothing_left);
+    assert!(code == 2 && err.contains("claude: not signed in; codex: not installed") && !err.contains("--only"), "{err}");
+    assert!(!b.root.join("calls.jsonl").exists(), "no reviewer started");
+    // the questions are asked outside the checkout, whose files must have no part in the answer
+    let checks = std::fs::read_to_string(b.root.join("calls.jsonl.checks")).unwrap();
+    assert!(checks.lines().all(|l| serde_json::from_str::<Value>(l).unwrap()["cwd"] == "/"), "{checks}");
+
+    // the round that did not start is the one that now runs, and what it does not use is not asked
+    let (code, _, err) = run(&[&review[..], &["--only", "claude"]].concat(), &env(&claude, &[]));
+    assert_eq!(code, 1, "{err}");
+    for (round, args, extra) in [
+        ("02", vec![], vec![]),
+        ("03", vec!["--no-check"], vec![("FAKE_CODEX_CHECK", "limit")]),
+        ("04", vec![], vec![("FAKE_CODEX_CHECK", "garbage")]),
+    ] {
+        b.round(round);
+        let args = [&["--task", "pr-1", "--round", round, "--profile", "focused"], &args[..]].concat();
+        let (code, _, err) = run(&args, &env(&both, &extra));
+        assert_eq!(code, 1, "{round}: {err}");
+    }
+    let (code, out, err) = run(&["check", "--profile", "focused"], &env(&both, &[]));
+    let said: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {err}"));
+    assert_eq!((code, &said["ready"], said["only"].as_array().unwrap().len()), (0, &Value::Bool(true), 0), "{out}");
+    let codex = said["executors"].as_array().unwrap().iter().find(|e| e["executor"] == "codex").unwrap();
+    assert_eq!((&codex["logged_in"], codex["limits"][0]["used_percent"].as_f64()), (&Value::Bool(true), Some(10.0)), "{out}");
+}

@@ -102,6 +102,7 @@ impl Runner for Codex {
             argv: self.args(&req),
             env: vec![],
             stdin: prompt,
+            hold_stdin: None,
             cancel: req.cancel,
             tee: req.raw.take(),
             tee_err: req.raw_err.take(),
