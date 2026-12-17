@@ -32,7 +32,8 @@ const TOKENS_MARKER: &str = "tokens used";
 /// The line codex prints above each command it starts. A command its sandbox refuses prints nothing.
 const EXEC_MARKER: &str = "exec";
 /// What macOS puts in place of a command's output when the sandbox cannot start it, which happens when
-/// codex already runs inside another sandbox.
+/// codex already runs inside another sandbox. What Linux prints there is not known from a run, so a
+/// refusal on Linux goes undetected.
 const SANDBOX_REFUSAL: &str = "sandbox-exec: sandbox_apply: Operation not permitted";
 const ROLLOUT_POLL: Duration = Duration::from_millis(500);
 /// Tools that run a shell command and carry it in the payload, so the name alone reports nothing.
@@ -54,15 +55,28 @@ pub struct Codex {
 }
 
 impl Codex {
-    /// The sandbox alone does not hold a reviewer. An `allow` rule in a `.rules` file, the user's or the
-    /// reviewed project's, can start a command outside it, hence `--ignore-rules`; and nobody is there to
+    /// The sandbox holds the commands of the model and nothing else. An `allow` rule in a `.rules` file
+    /// starts a command outside it, hence `--ignore-rules`. An MCP server starts outside it too, and the
+    /// checkout's `.codex/config.toml` can name one once the user's config trusts the project, hence
+    /// `--ignore-user-config`, which drops that trust and the user's own servers. Hooks also live in
+    /// `$CODEX_HOME/hooks.json`, which that flag leaves alone, hence `--disable hooks`. Nobody is there to
     /// answer an approval request, hence `approval_policy=never`.
     fn args(&self, req: &Request<'_>) -> Vec<String> {
         let sandbox = if self.opts.codex_sandbox.is_empty() { "read-only" } else { &self.opts.codex_sandbox };
-        let mut argv: Vec<String> =
-            ["exec", "--skip-git-repo-check", "--ignore-rules", "--sandbox", sandbox, "-c", "approval_policy=never"]
-                .map(String::from)
-                .to_vec();
+        let mut argv: Vec<String> = [
+            "exec",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--disable",
+            "hooks",
+            "--sandbox",
+            sandbox,
+            "-c",
+            "approval_policy=never",
+        ]
+        .map(String::from)
+        .to_vec();
         if !req.model.is_empty() {
             argv.extend(["-m".to_string(), req.model.to_string()]);
         }
@@ -493,6 +507,8 @@ mod tests {
         };
         let argv = Codex { opts }.args(&req);
         assert!(argv.contains(&"--ignore-rules".to_string()));
+        assert!(argv.contains(&"--ignore-user-config".to_string()), "an MCP server would start outside the sandbox");
+        assert!(argv.windows(2).any(|w| w == ["--disable", "hooks"]), "a hook would run outside the sandbox");
         assert!(argv.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(argv.windows(2).any(|w| w == ["-c", "approval_policy=never"]));
     }

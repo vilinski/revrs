@@ -124,6 +124,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             }
         }
         let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
+        src.stat.sandbox_refused = refused;
         match judge(&spec.name, result) {
             Ok(payload) => {
                 ctx.stagger.release();
@@ -301,6 +302,12 @@ pub(super) fn report(sources: &[Source]) -> Report {
             rep.sources.degraded.push(s.spec.name.clone());
         } else {
             rep.sources.reported += 1;
+            if stat.sandbox_refused {
+                rep.warnings.push(format!(
+                    "agent {} could not read the change: its sandbox refused to start every command, so check its findings against the code",
+                    s.spec.name
+                ));
+            }
             rep.findings.extend(s.findings.iter().cloned());
         }
         rep.sources.agents.push(stat);

@@ -205,6 +205,50 @@ fn a_codex_whose_sandbox_refused_every_command_is_not_a_clean_review() {
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
     assert!(!rep["findings"].as_array().unwrap().is_empty(), "{err}");
     assert!(rep["findings"].as_array().unwrap().iter().all(|f| f["verdict"] == "unverified"), "{rep}");
+    // every list the caller reads names the agents that reported without reading the change
+    assert_eq!(rep["warnings"].as_array().unwrap().len(), 2, "{rep}");
+    assert!(rep["warnings"][0].as_str().unwrap().contains("could not read the change"), "{rep}");
+    // one command that ran is proof of a working sandbox, whatever text its output quotes
+    let (code, rep, err) = b.review("03", &[], &env("quoted"));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
+    assert!(rep.get("warnings").is_none_or(|w| w.as_array().is_none_or(Vec::is_empty)), "{rep}");
+}
+
+#[test]
+fn a_checkout_cannot_loosen_the_codex_sandbox() {
+    let b = Bench::new("sandbox");
+    b.round("01");
+    let project = b.root.join("repo/.revrs/config");
+    let run = |args: &[&str]| b.cmd(&[&["--task", "pr-1", "--round", "01", "--profile", "focused"], args].concat(), &[]);
+    let sandbox = || {
+        let call = b.calls().into_iter().rfind(|c| c["bin"] == "codex").unwrap();
+        let args: Vec<String> = serde_json::from_value(call["args"].clone()).unwrap();
+        args[args.iter().position(|a| a == "--sandbox").unwrap() + 1].clone()
+    };
+    for loose in ["workspace-write", "danger-full-access"] {
+        std::fs::write(&project, format!("codex-sandbox = {loose}\n")).unwrap();
+        let out = run(&[]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("codex-sandbox") && err.contains(loose) && err.contains("--codex-sandbox"), "{err}");
+        assert!(!b.root.join("calls.jsonl").exists(), "no agent started");
+    }
+    // the same value from the person who runs the review is their decision, and it wins over the checkout
+    let out = run(&["--codex-sandbox", "workspace-write"]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(sandbox(), "workspace-write");
+    std::fs::write(&project, "codex-sandbox = read-only\n").unwrap();
+    std::fs::write(b.root.join("cfg/config"), "codex-sandbox = danger-full-access\n").unwrap();
+    b.round("02");
+    let out = b.cmd(&["--task", "pr-1", "--round", "02", "--profile", "focused"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(sandbox(), "read-only", "a checkout may tighten it");
+    std::fs::remove_file(&project).unwrap();
+    b.round("03");
+    let out = b.cmd(&["--task", "pr-1", "--round", "03", "--profile", "focused"], &[]);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(sandbox(), "danger-full-access");
 }
 
 #[test]

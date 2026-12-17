@@ -232,6 +232,9 @@ pub struct SourceStat {
     /// The runner the profile named, when `--only` moved this agent off it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub moved_from: String,
+    /// The agent's sandbox started none of its commands, so whatever it reported comes from the prompt alone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_refused: bool,
     pub degraded: bool,
     /// Why a degraded agent reported nothing, as the run recorded it: a caller deciding whether to rerun
     /// on another executor needs to tell a usage limit, with its reset time, from a crash.

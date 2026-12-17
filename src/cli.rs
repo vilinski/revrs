@@ -224,6 +224,15 @@ impl Knobs {
                 return Err(format!("invalid --{name} {:?}, want one of {vocab:?}", values[name]));
             }
         }
+        // the project layer belongs to the checkout under review, which must not widen its own reviewer's reach
+        if origins["codex-sandbox"] == "project" && values["codex-sandbox"] != "read-only" {
+            return Err(format!(
+                "codex-sandbox = {} in {}: a checkout may not loosen the sandbox of its reviewers; pass --codex-sandbox or set it in {}",
+                values["codex-sandbox"],
+                project_dir.unwrap_or_default().join("config").display(),
+                user_dir.join("config").display()
+            ));
+        }
         let dur = |name: &str| parse_duration(&values[name]).map_err(|e| format!("--{name}: {e}"));
         let num = |name: &str| {
             values[name].trim().parse::<usize>().map_err(|_| format!("--{name}: {:?} is not a non-negative number", values[name]))
