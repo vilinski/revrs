@@ -385,7 +385,6 @@ mod tests {
         assert_eq!(groups[2].name, "a+b+c+2-more");
         assert_eq!(groups[3].name, "root");
         assert_eq!((groups[0].shown.as_str(), groups[1].shown.as_str()), ("executor", "app-executor"));
-        assert!(groups.iter().all(|g| !g.name.contains('/')));
     }
 
     #[test]

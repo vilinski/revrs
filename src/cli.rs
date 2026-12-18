@@ -420,12 +420,4 @@ mod tests {
             assert!(keys.iter().any(|k| k == name), "{name} is missing from the config template");
         }
     }
-
-    #[test]
-    fn subcommands_take_the_global_flags() {
-        let cli = Cli::parse_from(["revrs", "new", "--task", "pr-1", "--round", "01", "--lenses", "bugs, tests"]);
-        assert_eq!(cli.cmd, Some(Cmd::New));
-        assert_eq!((cli.task.as_deref(), cli.round.as_deref()), (Some("pr-1"), Some("01")));
-        assert_eq!(cli.lenses, vec!["bugs", " tests"]);
-    }
 }

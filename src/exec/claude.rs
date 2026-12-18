@@ -206,7 +206,6 @@ mod tests {
         assert!(out["findings"].is_array());
         assert_eq!(res.cost.known_usd, Some(0.5172575));
         assert_eq!(res.tokens, 119130);
-        assert!(res.tokens > 0);
         assert!(res.actual_model.starts_with("claude-"), "{}", res.actual_model);
         let ev = events.lock().unwrap();
         assert!(ev.iter().any(|(k, _)| *k == EvKind::Activity));

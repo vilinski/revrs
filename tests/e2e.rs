@@ -401,7 +401,7 @@ fn a_bad_invocation_is_a_tool_error_and_creates_nothing() {
     }
     assert!(!b.root.join("repo/.revrs").exists(), "a typo'd task is an error, never an empty task");
     // an empty scope is refused before anything is claimed
-    let out = b.cmd(&["new", "--task", "pr-1", "--round", "01"], &[]);
+    let out = b.cmd(&["new", "--task", "pr-1", "--round", "01", "--lenses", "bugs, tests"], &[]);
     assert!(out.status.success());
     let out = b.cmd(&["--task", "pr-1", "--round", "01"], &[]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("scope.md is required"));

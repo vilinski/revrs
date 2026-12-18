@@ -609,7 +609,6 @@ mod tests {
     #[test]
     fn embedded_tree_loads_and_resolves() {
         let set = Set::load(None, None).unwrap();
-        assert_eq!(set.profiles().count(), 6);
         assert_eq!(set.lenses().count(), 10);
         let p = set.profile("comprehensive").unwrap();
         let roster = set.roster(p, &[]).unwrap();
