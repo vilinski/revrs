@@ -798,3 +798,69 @@ fn a_verifier_stopped_by_a_limit_says_so() {
     let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
     assert!(warning.starts_with("verify src rate limited: "), "{warning}");
 }
+
+#[test]
+fn a_limit_is_named_also_when_the_sandbox_refused_every_command() {
+    let b = Bench::new("refused-limit");
+    let home = b.root.join("codex-home");
+    let env = [("FAKE_CODEX_FAIL", "1"), ("FAKE_CODEX_REFUSED", "empty"), ("CODEX_HOME", home.to_str().unwrap())];
+    // a finder: waiting for the reset helps, a fix of the sandbox does not
+    b.profile("---\nmodel: claude\nagents:\n  - {name: bugs, lenses: [bugs], model: codex}\n---\n");
+    let (code, _, err) = b.review("01", &[], &env);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("degraded: agent bugs rate limited: ") && !err.contains("sandbox"), "{err}");
+    // a verifier
+    b.profile("---\nmodel: codex\nagents:\n  - {name: bugs, lenses: [bugs], model: claude}\n---\n");
+    let (_, rep, err) = b.review("02", &[], &env);
+    let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
+    assert!(warning.starts_with("verify src rate limited: ") && !warning.contains("sandbox"), "{warning}");
+}
+
+#[test]
+fn only_what_would_start_is_checked() {
+    let b = Bench::new("what-starts");
+    let check = |profile: &str, args: &[&str], names: &[&str], extra: &[(&'static str, &str)]| {
+        b.profile(profile);
+        let env = b.on_path(names, extra);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = b.cmd(&[&["check", "--profile", "focused"], args].concat(), &env);
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out.status.code(), said)
+    };
+    let two = "  - {name: bugs, lenses: [bugs]}\n  - {name: peer, lenses: [bugs]}\n";
+    let dedupe = format!("---\nmodel: claude\nagents:\n{two}stages: {{dedupe: codex}}\n---\n");
+    assert_eq!(check(&dedupe, &[], &["claude"], &[]).0, Some(2));
+    assert_eq!(check(&dedupe, &["--no-dedupe"], &["claude"], &[]).0, Some(0));
+    let verify = format!("---\nmodel: claude\nagents:\n{two}stages: {{verify: codex}}\n---\n");
+    assert_eq!(check(&verify, &[], &["claude"], &[]).0, Some(2));
+    assert_eq!(check(&verify, &["--no-verify"], &["claude"], &[]).0, Some(0));
+    // a review cut to some lenses runs on the default CLI, but --only can move it to any CLI of the profile
+    let peer = "---\nmodel: claude\nagents:\n  - {name: peer, lenses: [bugs], model: codex}\n---\n";
+    let (code, said) = check(peer, &["--lenses", "bugs"], &["claude", "codex"], &[("FAKE_CLAUDE_WEEK", "100")]);
+    assert_eq!((code, said["executors"].as_array().map(Vec::len)), (Some(2), Some(1)), "{said}");
+    assert_eq!(said["only"], serde_json::json!(["codex"]), "{said}");
+}
+
+#[test]
+fn a_reused_agent_is_not_checked() {
+    let b = Bench::new("reused-check");
+    let stages = "stages: {dedupe: codex, verify: codex}\n";
+    b.profile(&format!(
+        "---\nmodel: claude\nagents:\n  - {{name: bugs, lenses: [bugs]}}\n  - {{name: peer, lenses: [bugs], model: codex}}\n{stages}---\n"
+    ));
+    let run = |round: &str, names: &[&str], extra: &[&str], fail: &[(&'static str, &str)]| {
+        b.round(round);
+        let key = b.review_key(&b.root.join("repo/.revrs/tasks/pr-1").join(round).join("input"), "a");
+        let env = b.on_path(names, fail);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let args = [&["--task", "pr-1", "--round", round, "--profile", "focused", "--review-key", key.to_str().unwrap()], extra].concat();
+        let out = b.cmd(&args, &env);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (code, err) = run("01", &["claude", "codex"], &[], &[("FAKE_CODEX_FAIL", "1")]);
+    assert_eq!(code, Some(1), "{err}");
+    // claude has used up its limit, but only its agent needs it, and that one is taken from round 01
+    let (code, err) = run("02", &["claude", "codex"], &["--only", "claude,codex", "--reuse-find", "01"], &[("FAKE_CLAUDE_WEEK", "100")]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("agent bugs reused from 01"), "{err}");
+}

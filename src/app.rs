@@ -80,10 +80,26 @@ fn runners(cli: &Cli, set: &Set, profile: &Profile, roster: &[AgentSpec], reused
     Ok(out)
 }
 
-/// The executors of `checked` that can work, when some cannot and `--only` with the rest is a valid run.
-fn able(authored: &Profile, checked: &[check::Status]) -> Vec<String> {
-    let able: Vec<String> = checked.iter().filter(|s| s.problem.is_none()).map(|s| s.executor.clone()).collect();
-    if able.is_empty() || able.len() == checked.len() || authored.only(&able).is_err() { vec![] } else { able }
+/// The executors that can work, when some of `checked` cannot and `--only` with the rest is a valid run.
+/// When none of `checked` can, `ask` checks the other executors of the authored profile: a review cut to
+/// some lenses checks only their CLIs, but `--only` can move it to any CLI of the profile.
+fn able(authored: &Profile, checked: &[check::Status], ask: impl FnOnce(&[Runner]) -> Vec<check::Status>) -> Vec<String> {
+    if checked.iter().all(|s| s.problem.is_none()) {
+        return vec![];
+    }
+    let pick = |all: &[&check::Status]| -> Vec<String> {
+        let able: Vec<String> = all.iter().filter(|s| s.problem.is_none()).map(|s| s.executor.clone()).collect();
+        if able.is_empty() || authored.only(&able).is_err() { vec![] } else { able }
+    };
+    let mut all: Vec<&check::Status> = checked.iter().collect();
+    let first = pick(&all);
+    let others: Vec<Runner> = authored.runners().filter(|r| !checked.iter().any(|s| s.executor == r.executor)).cloned().collect();
+    if !first.is_empty() || others.is_empty() {
+        return first;
+    }
+    let more = ask(&others);
+    all.extend(&more);
+    pick(&all)
 }
 
 /// `revrs check`: what the check before a review finds, without the review.
@@ -93,12 +109,15 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let runners = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
-    let checked = check::executors(&runners, &cli::resolve_workdir(cli.workdir.as_deref())?, cli.preserve_api_key, &cancel);
+    let workdir = cli::resolve_workdir(cli.workdir.as_deref())?;
+    let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, &cancel);
+    let checked = ask(&runners);
+    let only = able(authored, &checked, ask);
     if cancel.is_set() {
         return Err(cancel.cause().into());
     }
     let ready = checked.iter().all(|s| s.problem.is_none());
-    print_json(&json!({"profile": profile.name, "ready": ready, "executors": checked, "only": able(authored, &checked)}))?;
+    print_json(&json!({"profile": profile.name, "ready": ready, "executors": checked, "only": only}))?;
     Ok(if ready { 0 } else { 2 })
 }
 
@@ -145,13 +164,14 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         // a round that cannot be claimed says so itself: the message below calls the round unused
         archive::free(&rc.task_dir.join(&round))?;
         let runners = runners(cli, set, profile, &roster, |name| cached(name).is_some())?;
-        let checked = check::executors(&runners, &rc.workdir, cli.preserve_api_key, &cancel);
+        let ask = |runners: &[Runner]| check::executors(runners, &rc.workdir, cli.preserve_api_key, &cancel);
+        let checked = ask(&runners);
+        let only = able(authored, &checked, ask);
         if cancel.is_set() {
             return Err(cancel.cause().into());
         }
         let problems: Vec<String> = checked.iter().filter_map(|s| s.problem.as_ref().map(|p| format!("{}: {p}", s.executor))).collect();
         if !problems.is_empty() {
-            let only = able(authored, &checked);
             let only = if only.is_empty() { String::new() } else { format!("with --only {}, or ", only.join(",")) };
             return Err(format!(
                 "review not started: {}. Round {round} is still unused: run it again when this is solved, {only}with --no-check to start anyway",

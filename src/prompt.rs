@@ -225,6 +225,11 @@ impl Profile {
     }
 
     /// Every runner the profile names, in the order `only` picks a target from: its own, each agent's, each stage's.
+    /// Every runner the profile names: its default, its agents and its stages.
+    pub fn runners(&self) -> impl Iterator<Item = &Runner> {
+        std::iter::once(&self.runner).chain(self.agents.iter().map(|a| &a.runner)).chain(self.stages.values())
+    }
+
     fn runners_mut(&mut self) -> impl Iterator<Item = &mut Runner> {
         std::iter::once(&mut self.runner).chain(self.agents.iter_mut().map(|a| &mut a.runner)).chain(self.stages.values_mut())
     }

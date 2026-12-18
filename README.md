@@ -264,6 +264,7 @@ The reviewed checkout must not run code on your machine, and no file in it may l
   It loads neither your `settings.json` nor the `.claude/settings.json` of the checkout, whose hooks would otherwise run during the review.
   By the Claude Code documentation this also leaves out `CLAUDE.md` and `.claude/rules/`.
   Write the rules that the review must apply into `./.revrs/profile.md`, or for one round into its `input/profile.md`.
+  A round profile replaces `./.revrs/profile.md`, so copy that text into it first.
   Managed settings still apply.
   `claude` has no sandbox here: its reviewer has no tool that edits files, but its `Bash` runs with your rights.
   To give the agents a setting, such as an `apiKeyHelper`, name a wrapper in `REVRS_CLAUDE_BIN` that runs `claude` with `--settings <file>`.
@@ -278,6 +279,8 @@ The reviewed checkout must not run code on your machine, and no file in it may l
   codex still reads the `AGENTS.md` of the checkout.
 - `opencode` skips the project configuration of the checkout.
 - `agy` may not write files, but revrs does not keep it from loading its own settings or those of the checkout.
+- No git command of a reviewer runs a hook of the checkout: revrs adds `core.hooksPath=/dev/null` to `GIT_CONFIG_PARAMETERS`.
+  With a relative `core.hooksPath`, git would take the hooks from the reviewed tree.
   Do not use it on a branch that you do not trust.
 
 The `.revrs/` directory of the checkout is different: revrs does load it, and its prompts and settings steer the agents.

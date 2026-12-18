@@ -52,14 +52,17 @@ The scope is `git diff $base $head`.
 If the rules of the user or the project name a place for worktrees, use that place and keep the name.
 
 **For a pull request that you do not trust, write each git command in `$wt` as `git -c core.hooksPath=/dev/null`**, also
-`commit` and `switch`, and the commands that you write into `$scope`. If the project sets `core.hooksPath` to a relative
-path, git takes the hooks from the worktree where it runs, and these are files of the pull request.
+`commit`, `switch` and `worktree remove`, and the commands that you write into `$scope`. If the project sets
+`core.hooksPath` to a relative path, git takes the hooks from the worktree where it runs, and these are files of the
+pull request. revrs turns the hooks off for the git commands of the reviewers itself.
 
 **The base worktree.** If the pull request edits `.revrs/` and its branch is checked out here, make a second worktree of
-the base and start every `revrs` command there. `--tasks-dir` keeps the rounds in this checkout:
+the base and start every `revrs` command there. `--tasks-dir` keeps the rounds in this checkout, but only when the
+pull request has no files there; else stop and tell the user:
 
 ```bash
-git -c core.hooksPath=/dev/null worktree add --detach "$(dirname "$wt")/revrs-pr-<n>-base" "$base_tip"
+test -z "$(git ls-files .revrs/tasks)" &&
+git -c core.hooksPath=/dev/null worktree add --detach "$(dirname "$wt")/revrs-pr-<n>-base" "$base_tip" &&
 echo "tasks=$PWD/.revrs/tasks"      # pass this path as --tasks-dir to every revrs command
 ```
 
@@ -67,14 +70,16 @@ Keep the worktree while you fix or loop. **Remove the worktree when the work on 
 review failed or you stop early**:
 
 ```bash
-git -C "$wt" status --short; git -C "$wt" log --oneline "$head"..HEAD    # changes and commits that would be lost
+git -c core.hooksPath=/dev/null -C "$wt" status --short     # changes that would be lost
+git -c core.hooksPath=/dev/null -C "$wt" log --oneline "$head"..HEAD     # commits that would be lost
 ```
 
 If there are changes or commits that you made for the user, put them on a branch first and name the branch to the user.
 Only then remove the worktree, and the base worktree if you made one:
 
 ```bash
-git worktree remove "$wt"
+git -c core.hooksPath=/dev/null worktree remove "$wt"
+git -c core.hooksPath=/dev/null worktree remove "$(dirname "$wt")/revrs-pr-<n>-base"    # if you made it
 ```
 
 If only build output or other leftovers of the review are there, add `--force`.

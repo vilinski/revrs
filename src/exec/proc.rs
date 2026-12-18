@@ -103,6 +103,7 @@ pub fn run(
     let mut cmd = Command::new(&bin);
     cmd.args(&spec.argv).current_dir(&opts.workdir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     scrub(&mut cmd, opts.preserve_api_key);
+    cmd.env(GIT_PARAMETERS, no_git_hooks(std::env::var(GIT_PARAMETERS).ok().as_deref()));
     cmd.envs(spec.env.iter().map(|(k, v)| (k, v)));
     // SAFETY: setsid is async-signal-safe and touches no memory. A new session rather than a new
     // group: a descendant touching terminal I/O would otherwise stop the whole group with SIGTTIN.
@@ -244,6 +245,20 @@ fn scrub(cmd: &mut Command, preserve_api_key: bool) {
     cmd.env_remove("CLAUDECODE");
     if !preserve_api_key {
         cmd.env_remove("ANTHROPIC_API_KEY");
+    }
+}
+
+/// What `git -c` hands to the git commands it starts, and they to theirs.
+const GIT_PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
+
+/// A reviewer's git commands must not run the hooks of the checkout: with a relative `core.hooksPath`,
+/// git takes them from the reviewed tree. Not `GIT_CONFIG_COUNT`: codex drops every variable whose
+/// name holds `KEY` from the commands it starts, and git refuses a count without its keys.
+fn no_git_hooks(given: Option<&str>) -> String {
+    let off = "'core.hooksPath'='/dev/null'";
+    match given.map(str::trim) {
+        Some(g) if !g.is_empty() => format!("{g} {off}"),
+        _ => off.into(),
     }
 }
 
@@ -444,5 +459,28 @@ mod tests {
         let mut spec = sh("echo \"[$EXTRA]\"", "", &cancel);
         spec.env.push(("EXTRA".into(), "e".into()));
         assert_eq!(run(&opts(0, 0), spec, &Live::default(), &mut |_| {}, &|_| {}).unwrap().raw, "[e]\n");
+    }
+
+    #[test]
+    fn a_reviewer_runs_no_hook_of_the_checkout() {
+        let dir = std::env::temp_dir().join(format!("revrs-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("hooks")).unwrap();
+        let hook = dir.join("hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\ntouch ran\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let git = "git -c user.name=t -c user.email=t@t -c commit.gpgsign=false";
+        let script = format!(
+            "cd '{}' && git init -q && git config core.hooksPath hooks && {git} commit -q --allow-empty -m x && git config --get core.hooksPath",
+            dir.display()
+        );
+        let cancel = Cancel::new();
+        let out = run(&opts(0, 0), sh(&script, "", &cancel), &Live::default(), &mut |_| {}, &|_| {}).unwrap();
+        assert_eq!(out.raw, "/dev/null\n");
+        assert!(!dir.join("ran").exists(), "the hook of the checkout ran");
+        let _ = std::fs::remove_dir_all(&dir);
+        // what the caller set itself stays in force
+        assert_eq!(no_git_hooks(Some("'a.b'='c'")), "'a.b'='c' 'core.hooksPath'='/dev/null'");
+        assert_eq!(no_git_hooks(Some(" ")), "'core.hooksPath'='/dev/null'");
     }
 }

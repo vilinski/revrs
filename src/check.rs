@@ -178,9 +178,11 @@ fn reached(l: &Limit) -> String {
     format!("usage limit reached ({}){resets}", l.window)
 }
 
-/// The exhausted window that ends last: every CLI lists the shorter window first.
+/// The exhausted window that ends last, as every CLI lists the shorter window first; but one that says
+/// when it resets wins over one that does not.
 fn exhausted(limits: &[Limit], counts: impl Fn(&Limit) -> bool) -> Option<&Limit> {
-    limits.iter().rfind(|l| l.used_percent >= 100.0 && counts(l))
+    let hit: Vec<&Limit> = limits.iter().filter(|l| l.used_percent >= 100.0 && counts(l)).collect();
+    hit.iter().rev().find(|l| !l.resets.is_empty()).or(hit.last()).copied()
 }
 
 /// Only for a plain Anthropic login: another provider brings its own credentials.
@@ -280,8 +282,9 @@ fn agy_limits(out: &str) -> (Vec<Limit>, Option<String>) {
                 .collect()
         })
         .collect();
+    // the first group to reset ends the stop, and the times are local text: each group says its own
     let empty: Option<Vec<&Limit>> = groups.iter().map(|g| exhausted(g, |_| true)).collect();
-    let problem = empty.and_then(|e| e.first().map(|l| reached(l)));
+    let problem = empty.filter(|e| !e.is_empty()).map(|e| e.into_iter().map(reached).collect::<Vec<_>>().join("; "));
     (groups.into_iter().flatten().collect(), problem)
 }
 
@@ -333,6 +336,9 @@ mod tests {
         assert_eq!(claude_blocked(&limits, &["sonnet", ""]), None);
         assert!(claude_blocked(&limits, &["sonnet", "claude-fable-5-2"]).unwrap().contains("Fable"));
         assert!(claude_blocked(&usage("Current week (Sonnet only): 100% used"), &["sonnet"]).is_some());
+        // a window that says when it resets is the one quoted
+        let limits = usage("Current session: 100% used · resets Dec 18 at 12:50am\nCurrent week (Fable): 100% used");
+        assert_eq!(claude_blocked(&limits, &["fable"]).unwrap(), "usage limit reached (session), resets Dec 18 at 12:50am");
     }
 
     #[test]
@@ -384,6 +390,7 @@ mod tests {
         let (limits, problem) = agy_limits(&answer(&[0.0, 0.96]));
         assert_eq!((limits[0].used_percent, limits[1].used_percent, problem), (100.0, 4.0, None));
         assert!(agy_limits(&answer(&[0.0])).1.unwrap().starts_with("usage limit reached (G, weekly), resets 2026-12-20"));
+        assert_eq!(agy_limits(&answer(&[0.0, 0.0])).1.unwrap().matches("usage limit reached (G, weekly), resets").count(), 2);
         assert_eq!(agy_limits(&answer(&[])), (vec![], None));
         assert_eq!(agy_limits("Error: unknown command"), (vec![], None));
     }
