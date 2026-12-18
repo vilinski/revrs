@@ -278,9 +278,9 @@ The reviewed checkout must not run code on your machine, and no file in it may l
   To give the agents a setting, such as a `model_provider`, name a wrapper in `REVRS_CODEX_BIN` that runs `codex -c <key>=<value> "$@"`.
   codex still reads the `AGENTS.md` of the checkout.
 - `opencode` skips the project configuration of the checkout.
-- `agy` may not write files, but revrs does not keep it from loading its own settings or those of the checkout.
 - No git command of a reviewer runs a hook of the checkout: revrs adds `core.hooksPath=/dev/null` to `GIT_CONFIG_PARAMETERS`.
   With a relative `core.hooksPath`, git would take the hooks from the reviewed tree.
+- `agy` may not write files, but revrs does not keep it from loading its own settings or those of the checkout.
   Do not use it on a branch that you do not trust.
 
 The `.revrs/` directory of the checkout is different: revrs does load it, and its prompts and settings steer the agents.

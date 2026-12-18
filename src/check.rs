@@ -298,7 +298,7 @@ fn window(minutes: i64) -> String {
 }
 
 fn local(t: chrono::DateTime<chrono::Utc>) -> String {
-    t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()
+    t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %:z").to_string()
 }
 
 #[cfg(test)]

@@ -181,8 +181,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
     ctx.stagger.release();
     totals.lock().unwrap().record_attempt(&result);
     let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
-    // a limit or a stall says more about what to do next than the sandbox does
-    let blind = refused && result.as_ref().is_ok_and(|r| !r.rate_limited && !r.idle_timed_out);
+    let blind = result.as_ref().is_ok_and(crate::exec::RunResult::blind);
     let who = format!("verify {}", g.name);
     let result = result.and_then(crate::exec::RunResult::checked).map_err(|e| format!("{who}: {e}"));
     let raw = match super::find::judge(&who, result) {

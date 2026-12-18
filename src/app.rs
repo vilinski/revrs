@@ -80,26 +80,45 @@ fn runners(cli: &Cli, set: &Set, profile: &Profile, roster: &[AgentSpec], reused
     Ok(out)
 }
 
-/// The executors that can work, when some of `checked` cannot and `--only` with the rest is a valid run.
-/// When none of `checked` can, `ask` checks the other executors of the authored profile: a review cut to
-/// some lenses checks only their CLIs, but `--only` can move it to any CLI of the profile.
-fn able(authored: &Profile, checked: &[check::Status], ask: impl FnOnce(&[Runner]) -> Vec<check::Status>) -> Vec<String> {
+/// The executors that can work, when some of `checked` (the answers for the runners `asked`) cannot and
+/// `--only` with the rest is a valid run. When none of `checked` can, `ask` checks the other executors of
+/// the authored profile: a review cut to some lenses checks only their CLIs, but `--only` can move it to any
+/// CLI of the profile.
+fn able(
+    authored: &Profile,
+    asked: &[Runner],
+    checked: &[check::Status],
+    would_run: impl Fn(&[String]) -> Option<Vec<Runner>>,
+    mut ask: impl FnMut(&[Runner]) -> Vec<check::Status>,
+) -> Vec<String> {
     if checked.iter().all(|s| s.problem.is_none()) {
         return vec![];
     }
-    let pick = |all: &[&check::Status]| -> Vec<String> {
-        let able: Vec<String> = all.iter().filter(|s| s.problem.is_none()).map(|s| s.executor.clone()).collect();
-        if able.is_empty() || authored.only(&able).is_err() { vec![] } else { able }
-    };
-    let mut all: Vec<&check::Status> = checked.iter().collect();
-    let first = pick(&all);
     let others: Vec<Runner> = authored.runners().filter(|r| !checked.iter().any(|s| s.executor == r.executor)).cloned().collect();
+    let first = offer(&checked.iter().collect::<Vec<_>>(), asked, &would_run, &mut ask);
     if !first.is_empty() || others.is_empty() {
         return first;
     }
     let more = ask(&others);
-    all.extend(&more);
-    pick(&all)
+    let all: Vec<&check::Status> = checked.iter().chain(&more).collect();
+    offer(&all, &[asked, &others].concat(), &would_run, &mut ask)
+}
+
+/// The executors of `all` that can work, when the review that `--only` with them starts can work too. That
+/// review moves runners to models of the authored profile, and a limit can hold one model only, so a model
+/// that was not asked about is asked first.
+fn offer(
+    all: &[&check::Status],
+    asked: &[Runner],
+    would_run: &impl Fn(&[String]) -> Option<Vec<Runner>>,
+    ask: &mut impl FnMut(&[Runner]) -> Vec<check::Status>,
+) -> Vec<String> {
+    let able: Vec<String> = all.iter().filter(|s| s.problem.is_none()).map(|s| s.executor.clone()).collect();
+    let Some(runs) = (!able.is_empty()).then(|| would_run(&able)).flatten() else {
+        return vec![];
+    };
+    let new: Vec<Runner> = runs.into_iter().filter(|r| !asked.iter().any(|a| a.executor == r.executor && a.model == r.model)).collect();
+    if new.is_empty() || ask(&new).iter().all(|s| s.problem.is_none()) { able } else { vec![] }
 }
 
 /// `revrs check`: what the check before a review finds, without the review.
@@ -107,12 +126,17 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
     let (profile, _) = authored.only(&list(&cli.only))?;
     let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
-    let runners = runners(cli, set, &profile, &roster, |_| false)?;
+    let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
     let workdir = cli::resolve_workdir(cli.workdir.as_deref())?;
     let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, &cancel);
-    let checked = ask(&runners);
-    let only = able(authored, &checked, ask);
+    let checked = ask(&starts);
+    let would_run = |only: &[String]| {
+        let (moved, _) = authored.only(only).ok()?;
+        let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
+        runners(cli, set, &moved, &roster, |_| false).ok()
+    };
+    let only = able(authored, &starts, &checked, would_run, ask);
     if cancel.is_set() {
         return Err(cancel.cause().into());
     }
@@ -163,10 +187,15 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     if !cli.no_check {
         // a round that cannot be claimed says so itself: the message below calls the round unused
         archive::free(&rc.task_dir.join(&round))?;
-        let runners = runners(cli, set, profile, &roster, |name| cached(name).is_some())?;
+        let starts = runners(cli, set, profile, &roster, |name| cached(name).is_some())?;
         let ask = |runners: &[Runner]| check::executors(runners, &rc.workdir, cli.preserve_api_key, &cancel);
-        let checked = ask(&runners);
-        let only = able(authored, &checked, ask);
+        let checked = ask(&starts);
+        let would_run = |only: &[String]| {
+            let (moved, _) = authored.only(only).ok()?;
+            let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
+            runners(cli, set, &moved, &roster, |name| cached(name).is_some()).ok()
+        };
+        let only = able(authored, &starts, &checked, would_run, ask);
         if cancel.is_set() {
             return Err(cancel.cause().into());
         }

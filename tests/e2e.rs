@@ -839,6 +839,30 @@ fn only_what_would_start_is_checked() {
     let (code, said) = check(peer, &["--lenses", "bugs"], &["claude", "codex"], &[("FAKE_CLAUDE_WEEK", "100")]);
     assert_eq!((code, said["executors"].as_array().map(Vec::len)), (Some(2), Some(1)), "{said}");
     assert_eq!(said["only"], serde_json::json!(["codex"]), "{said}");
+    // --only claude would move peer to the default model, whose own limit is used up
+    let moved = "---\nmodel: claude/fable\nagents:\n  - {name: bugs, lenses: [bugs], model: claude/sonnet}\n  - {name: peer, lenses: [bugs], model: codex}\n---\n";
+    let quiet = ["--no-dedupe", "--no-verify"];
+    let out = |fable| check(moved, &quiet, &["claude", "codex"], &[("FAKE_CODEX_CHECK", "logged-out"), ("FAKE_CLAUDE_FABLE", fable)]);
+    assert_eq!(out("10").1["only"], serde_json::json!(["claude"]));
+    let (code, said) = out("100");
+    assert_eq!((code, &said["only"]), (Some(2), &serde_json::json!([])), "{said}");
+}
+
+#[test]
+fn a_cli_that_signs_in_its_own_way_is_not_refused() {
+    let b = Bench::new("own-way");
+    b.profile("---\nmodel: claude\nagents:\n  - {name: bugs, lenses: [bugs]}\n  - {name: peer, lenses: [bugs], model: codex}\n---\n");
+    let check = |env: &[(&str, String)]| {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = b.cmd(&["check", "--profile", "focused"], &env);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let logged_out = ("FAKE_CODEX_CHECK", "logged-out");
+    // a wrapper named in REVRS_CODEX_BIN may sign in in a way that `codex login status` does not know
+    assert_eq!(check(&[(logged_out.0, logged_out.1.into())]).0, Some(0));
+    // a key replaces the login
+    assert_eq!(check(&b.on_path(&["claude", "codex"], &[logged_out, ("CODEX_API_KEY", "k")])).0, Some(0));
+    assert_eq!(check(&b.on_path(&["claude", "codex"], &[logged_out])).0, Some(2));
 }
 
 #[test]

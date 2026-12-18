@@ -253,9 +253,10 @@ const GIT_PARAMETERS: &str = "GIT_CONFIG_PARAMETERS";
 
 /// A reviewer's git commands must not run the hooks of the checkout: with a relative `core.hooksPath`,
 /// git takes them from the reviewed tree. Not `GIT_CONFIG_COUNT`: codex drops every variable whose
-/// name holds `KEY` from the commands it starts, and git refuses a count without its keys.
+/// name holds `KEY` from the commands it starts, and git refuses a count without its keys. The entry is in the
+/// one-quote form: git before 2.31 reads only that form, and later git still reads it.
 fn no_git_hooks(given: Option<&str>) -> String {
-    let off = "'core.hooksPath'='/dev/null'";
+    let off = "'core.hooksPath=/dev/null'";
     match given.map(str::trim) {
         Some(g) if !g.is_empty() => format!("{g} {off}"),
         _ => off.into(),
@@ -480,7 +481,7 @@ mod tests {
         assert!(!dir.join("ran").exists(), "the hook of the checkout ran");
         let _ = std::fs::remove_dir_all(&dir);
         // what the caller set itself stays in force
-        assert_eq!(no_git_hooks(Some("'a.b'='c'")), "'a.b'='c' 'core.hooksPath'='/dev/null'");
-        assert_eq!(no_git_hooks(Some(" ")), "'core.hooksPath'='/dev/null'");
+        assert_eq!(no_git_hooks(Some("'a.b'='c'")), "'a.b'='c' 'core.hooksPath=/dev/null'");
+        assert_eq!(no_git_hooks(Some(" ")), "'core.hooksPath=/dev/null'");
     }
 }

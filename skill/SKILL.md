@@ -157,7 +157,7 @@ ends with `review not started`, the exit code is `2` and the round is still unus
 - **A usage limit**: decide as section 3 says for a reviewer stopped by a limit, with the `--only` that the message names.
   Leave out `agy` for an untrusted change. `--no-check` is for a user who pays for extra usage: never choose it yourself.
 - **Not installed or not signed in**: tell the user what to install or where to sign in. When nobody can answer, use
-  the `--only` that the message names and say so in the report.
+  the `--only` that the message names, without `agy` for an untrusted change, and say so in the report.
 
 `revrs check --profile <p>` gives the same answer as JSON without a review, with the used share of each limit.
 

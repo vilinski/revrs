@@ -21,7 +21,8 @@ if args == ["--setting-sources", "", "auth", "status"]:
 if "/usage" in args:
     week = os.environ.get("FAKE_CLAUDE_WEEK", "70")
     asked(json.dumps({"type": "result", "result": "Current session: 5% used · resets Dec 18 at 12:50am (Europe/Berlin)\n"
-                      f"Current week (all models): {week}% used · day 3 of 7 · resets Dec 22 at 4pm (Europe/Berlin)"}))
+                      f"Current week (all models): {week}% used · day 3 of 7 · resets Dec 22 at 4pm (Europe/Berlin)\n"
+                      f"Current week (Fable): {os.environ.get('FAKE_CLAUDE_FABLE', '10')}% used · resets Dec 22 at 4pm (Europe/Berlin)"}))
 
 prompt = sys.stdin.read()
 log = os.environ.get("FAKE_LOG")

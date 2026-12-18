@@ -83,6 +83,12 @@ pub struct RunResult {
 }
 
 impl RunResult {
+    /// The sandbox refused every command and nothing else explains the run: a limit or a stall says more about
+    /// what to do next than the sandbox does.
+    pub fn blind(&self) -> bool {
+        self.sandbox_refused && !self.rate_limited && !self.idle_timed_out
+    }
+
     /// Check for a late process error after charging any usage already received.
     pub fn checked(self) -> Result<Self, String> {
         match self.failure {
