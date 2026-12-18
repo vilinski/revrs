@@ -81,9 +81,9 @@ fn runners(cli: &Cli, set: &Set, profile: &Profile, roster: &[AgentSpec], reused
 }
 
 /// The executors that can work, when some of `checked` (the answers for the runners `asked`) cannot and
-/// `--only` with the rest is a valid run. When none of `checked` can, `ask` checks the other executors of
-/// the authored profile: a review cut to some lenses checks only their CLIs, but `--only` can move it to any
-/// CLI of the profile.
+/// `--only` with the rest is a valid run. When no `--only` of `checked` gives a review that can work, `ask`
+/// checks the other executors of the authored profile: a review cut to some lenses checks only their CLIs,
+/// but `--only` can move it to any CLI of the profile.
 fn able(
     authored: &Profile,
     asked: &[Runner],
@@ -94,31 +94,49 @@ fn able(
     if checked.iter().all(|s| s.problem.is_none()) {
         return vec![];
     }
+    let mut known: Vec<(Runner, bool)> = asked.iter().map(|r| (r.clone(), works(r, checked))).collect();
+    let first = offer(&checked.iter().collect::<Vec<_>>(), &mut known, &would_run, &mut ask);
     let others: Vec<Runner> = authored.runners().filter(|r| !checked.iter().any(|s| s.executor == r.executor)).cloned().collect();
-    let first = offer(&checked.iter().collect::<Vec<_>>(), asked, &would_run, &mut ask);
     if !first.is_empty() || others.is_empty() {
         return first;
     }
     let more = ask(&others);
+    known.extend(others.into_iter().map(|r| {
+        let ok = works(&r, &more);
+        (r, ok)
+    }));
     let all: Vec<&check::Status> = checked.iter().chain(&more).collect();
-    offer(&all, &[asked, &others].concat(), &would_run, &mut ask)
+    offer(&all, &mut known, &would_run, &mut ask)
 }
 
 /// The executors of `all` that can work, when the review that `--only` with them starts can work too. That
 /// review moves runners to models of the authored profile, and a limit can hold one model only, so a model
-/// that was not asked about is asked first.
+/// that is not in `known` (each runner asked so far and whether it can work) is asked first.
 fn offer(
     all: &[&check::Status],
-    asked: &[Runner],
+    known: &mut Vec<(Runner, bool)>,
     would_run: &impl Fn(&[String]) -> Option<Vec<Runner>>,
     ask: &mut impl FnMut(&[Runner]) -> Vec<check::Status>,
 ) -> Vec<String> {
+    let same = |a: &Runner, b: &Runner| a.executor == b.executor && a.model == b.model;
     let able: Vec<String> = all.iter().filter(|s| s.problem.is_none()).map(|s| s.executor.clone()).collect();
     let Some(runs) = (!able.is_empty()).then(|| would_run(&able)).flatten() else {
         return vec![];
     };
-    let new: Vec<Runner> = runs.into_iter().filter(|r| !asked.iter().any(|a| a.executor == r.executor && a.model == r.model)).collect();
-    if new.is_empty() || ask(&new).iter().all(|s| s.problem.is_none()) { able } else { vec![] }
+    let new: Vec<Runner> = runs.iter().filter(|r| !known.iter().any(|(k, _)| same(k, r))).cloned().collect();
+    if !new.is_empty() {
+        let said = ask(&new);
+        known.extend(new.into_iter().map(|r| {
+            let ok = works(&r, &said);
+            (r, ok)
+        }));
+    }
+    if runs.iter().all(|r| known.iter().any(|(k, ok)| *ok && same(k, r))) { able } else { vec![] }
+}
+
+/// Whether the executor of `runner` reported no problem in `said`.
+fn works<'a>(runner: &Runner, said: impl IntoIterator<Item = &'a check::Status>) -> bool {
+    said.into_iter().any(|s| s.executor == runner.executor && s.problem.is_none())
 }
 
 /// `revrs check`: what the check before a review finds, without the review.
