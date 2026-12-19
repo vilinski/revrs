@@ -54,7 +54,7 @@ impl Runner for Agy {
         if !self.opts.idle_timeout.is_zero() {
             sink(EvKind::Info, format!("idle timeout: {}", fmt_duration(self.opts.idle_timeout)));
         }
-        let mut state = Stream { structured: req.schema.is_some(), ..Default::default() };
+        let mut state = Stream { structured: req.schema.is_some(), shape: super::answer_key(req.schema), ..Default::default() };
         let mut lines = Lines::default();
         let spec = Spec {
             bin: "agy",
@@ -88,6 +88,7 @@ struct Stream {
     res: RunResult,
     texts: HashMap<i64, String>,
     structured: bool,
+    shape: String,
 }
 
 impl Stream {
@@ -103,9 +104,13 @@ impl Stream {
             if s("status") == "ERROR" && !s("error").is_empty() {
                 sink(EvKind::Info, clamp(&format!("agy error: {}", flatten(s("error")))));
             }
-            // a run that ends without an answer reports structured_output as null
+            // a run that ends without an answer reports structured_output as null; when narration
+            // precedes the JSON, agy can fail its own finish step and omit structured_output even
+            // though status is SUCCESS and the answer sits at the end of response
             if let Some(out) = r.get("structured_output").filter(|v| !v.is_null()) {
                 self.res.structured = Some(out.to_string());
+            } else if self.structured && s("status") == "SUCCESS" {
+                self.res.structured = trailing_answer(s("response"), &self.shape);
             }
             let n = |k: &str| r.pointer(&format!("/usage/{k}")).and_then(Value::as_u64).unwrap_or(0);
             self.res.usage = crate::finding::Usage {
@@ -163,17 +168,39 @@ impl Stream {
     }
 }
 
-/// Cuts the structured answer off the end of a response. agy streams it as the text of its last step,
-/// often right after a closing line of narration; it is already on the result event, and as a log line
-/// it is a wall of JSON. The first brace whose remainder is one valid JSON value is the answer.
-fn without_answer(text: &str) -> String {
+/// Splits a response into leading narration and a trailing JSON object. agy streams the structured
+/// answer as the text of its last step, often right after a closing line of narration, and joins
+/// every step into `result.response`. The first top-level `{` whose value runs to the end is the
+/// answer; a truncated JSON prefix stops the search so a nested object inside it is never taken.
+fn split_answer(text: &str) -> Option<(&str, &str)> {
     let trimmed = text.trim();
-    for (i, _) in trimmed.match_indices('{') {
-        if matches!(json_prefix(&trimmed[i..]), Prefix::Complete(n) if n == trimmed.len() - i) {
-            return trimmed[..i].to_string();
+    let mut i = 0;
+    while let Some(off) = trimmed[i..].find('{') {
+        let at = i + off;
+        match json_prefix(&trimmed[at..]) {
+            Prefix::Truncated => return None,
+            Prefix::Invalid => i = at + 1,
+            Prefix::Complete(n) if at + n == trimmed.len() => return Some((&trimmed[..at], &trimmed[at..])),
+            Prefix::Complete(n) => i = at + n,
         }
     }
-    text.to_string()
+    None
+}
+
+/// Cuts the structured answer off the end of a response so a wall of JSON is not logged as activity.
+fn without_answer(text: &str) -> String {
+    split_answer(text).map_or_else(|| text.to_string(), |(prose, _)| prose.to_string())
+}
+
+/// Recovers the trailing structured JSON from `result.response` when agy omitted `structured_output`
+/// on a successful run. Requiring `shape` keeps a prose-ending snippet of another shape from reading
+/// as an answer.
+fn trailing_answer(text: &str, shape: &str) -> Option<String> {
+    let (_, answer) = split_answer(text)?;
+    if !shape.is_empty() && !serde_json::from_str::<Value>(answer).is_ok_and(|v| v.get(shape).is_some()) {
+        return None;
+    }
+    Some(answer.to_string())
 }
 
 #[cfg(test)]
@@ -209,5 +236,75 @@ mod tests {
         let mut st = Stream::default();
         st.line(r#"{"result":{"status":"ERROR","error":"boom","structured_output":null}}"#, &|_, _| {});
         assert!(st.res.structured.is_none());
+    }
+
+    #[test]
+    fn narration_before_json_recovers_when_structured_output_is_omitted() {
+        let events = Mutex::new(Vec::new());
+        let sink = |k: EvKind, t: String| events.lock().unwrap().push((k, t));
+        let mut st = Stream { structured: true, shape: "findings".into(), ..Default::default() };
+        let finding = json!({
+            "file": "src/lib.rs",
+            "line": 12,
+            "evidence": "let x = 1;",
+            "severity": "major",
+            "confidence": 85,
+            "title": "Stale value",
+            "body": "Uses old value.",
+            "lenses": ["bugs"]
+        });
+        let answer = json!({"findings": [finding]}).to_string();
+        let response = format!("Checking {{\"sample\": 1}} in config.\nFound one issue; finishing review.{answer}\n");
+        let lines = [
+            json!({"event": "init", "init": {"model": "gemini-4-neon"}}).to_string(),
+            json!({"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Checking {\"sample\": 1} in config."}}).to_string(),
+            json!({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "\n"}}).to_string(),
+            json!({"event": "step_update", "step_update": {"step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Found one issue; finishing review."}}).to_string(),
+            json!({"event": "step_update", "step_update": {"step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": format!("{answer}\n")}}).to_string(),
+            json!({"event": "step_update", "step_update": {"step_index": 3, "state": "ERROR", "step_type": "finish"}}).to_string(),
+            json!({"event": "result", "result": {
+                "status": "SUCCESS",
+                "response": response,
+                "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 20},
+                "denied_actions": [{"action": "custom", "display_name": "Finish"}]
+            }})
+            .to_string(),
+        ];
+        for line in &lines {
+            st.line(line, &sink);
+        }
+        let structured = st.res.structured.as_deref().expect("trailing JSON recovered from result.response");
+        assert!(crate::finding::answered(structured, crate::finding::Stage::Find));
+        let parsed: Value = serde_json::from_str(structured).unwrap();
+        assert_eq!(parsed["findings"][0]["title"], "Stale value");
+        assert_eq!(st.res.actual_model, "gemini-4-neon");
+        assert_eq!(st.res.tokens, 170);
+        let ev = events.lock().unwrap();
+        assert!(ev.iter().any(|(k, t)| *k == EvKind::Activity && t == "Found one issue; finishing review."));
+        assert!(!ev.iter().any(|(_, t)| t.contains("\"findings\"")), "the answer is not a log line");
+
+        // null structured_output on SUCCESS with an empty findings array recovers too
+        let mut empty = Stream { structured: true, shape: "findings".into(), ..Default::default() };
+        empty.line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"Done.{\"findings\":[]}\n","structured_output":null}}"#,
+            &|_, _| {},
+        );
+        assert_eq!(empty.res.structured.as_deref(), Some("{\"findings\":[]}"));
+    }
+
+    #[test]
+    fn missing_truncated_or_errored_response_stays_unanswered() {
+        for (structured, status, response) in [
+            (true, "SUCCESS", "Narrated progress and stopped without answering.\n"),
+            (true, "SUCCESS", "Done.{\"findings\":[{\"file\":\"a.rs\"}"),
+            (true, "SUCCESS", "Checking {\"other\": 1}\n"),
+            (true, "ERROR", "Done.{\"findings\":[]}\n"),
+            (false, "SUCCESS", "Done.{\"findings\":[]}\n"),
+        ] {
+            let mut st = Stream { structured, shape: "findings".into(), ..Default::default() };
+            let line = json!({"event": "result", "result": {"status": status, "response": response}}).to_string();
+            st.line(&line, &|_, _| {});
+            assert!(st.res.structured.is_none(), "expected None for structured={structured} status={status} response={response:?}");
+        }
     }
 }
