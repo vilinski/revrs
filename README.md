@@ -4,9 +4,60 @@
 [![Release](https://img.shields.io/github/v/release/vilinski/revrs?sort=semver)](https://github.com/vilinski/revrs/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Runs a structured multi-agent code review. It spawns and supervises `claude --print`, `codex exec`,
-`agy --print` and `opencode run` subprocesses and returns verified findings on stdout — built to be
-driven by a coding agent that then fixes what was found.
+Runs a structured multi-agent code review across `claude`, `codex`, `agy` and `opencode` and returns
+verified findings as JSON on stdout.
+
+A single reviewer misses defects or hallucinates line references. revrs fans out across multiple model
+CLIs in parallel with different lenses, checks every quoted line against the file mechanically,
+deduplicates by root cause, and runs a separate verification pass against the code. It modifies no
+source files and runs no git commands — it is built to be driven by your coding agent, which fixes
+what was found and runs the next round.
+
+## Quick start
+
+1. Install `revrs`:
+
+```
+brew install vilinski/tap/revrs
+```
+
+(Linux without Homebrew / WSL: see [Install](#install) below.)
+
+2. Install the `revrs` skill for your coding agent (see [The skill](#the-skill-for-claude-code-codex-and-agy) for all options):
+
+```
+claude plugin marketplace add vilinski/skills && claude plugin install revrs@vilinski
+```
+
+3. Ask your agent in any repository:
+
+> `revrs this branch` (or `revrs this branch, fix major findings, and re-review until clean`)
+
+The skill writes the review scope, runs `revrs`, reads the structured report, fixes confirmed defects,
+and opens the next round to compare `new`, `recurring` and `gone` findings.
+
+### What a finding looks like
+
+```json
+{
+  "file": "crates/core/src/commands/conflict.rs",
+  "line": 272,
+  "severity": "major",
+  "confidence": 92,
+  "sources": ["bugs+intent", "adversarial-agy"],
+  "lenses": ["bugs", "adversarial"],
+  "anchor": "exact",
+  "verdict": "confirmed",
+  "status": "new",
+  "title": "conflict.resolve fingerprint omits conflict-marker-size",
+  "body": "...",
+  "fix": "..."
+}
+```
+
+Every finding carries the processes that independently reported it (`sources`), whether its verbatim
+quote matched the file (`anchor`), the verifier's judgment (`verdict`), and its round-over-round
+state (`status`).
 
 ## How it works
 
@@ -49,8 +100,7 @@ runs in a read-only sandbox, agy and opencode are denied their write tools, and 
 tools but keeps a shell, where only its instructions stop it from writing.
 
 [OPTIMIZATIONS.md](OPTIMIZATIONS.md) describes what is tuned for token cost and for finding and fixing
-defects. **Run against a live model CLI with claude only**: a full review on four claude agents works end to end.
-The codex, agy and opencode stream decoders are tested on recorded CLI output, and whole reviews on stand-in CLIs.
+defects.
 
 ## Install
 
@@ -77,7 +127,7 @@ Each [release](https://github.com/vilinski/revrs/releases) also has an archive f
 Builds exist for macOS (arm64, x86_64) and Linux (arm64, x86_64, static musl, so any distribution).
 revrs is Unix only: it stops agents through Unix process groups (`setsid`, `kill` on the group) and locks rounds with `flock`, so on Windows it runs under WSL.
 
-### The skill for Claude Code and Codex
+### The skill for Claude Code, Codex and agy
 
 The skill `revrs` tells a coding agent how to use revrs: write the round, run the review, read the report, fix and review again.
 It is the plugin `revrs` in the marketplace `vilinski`, in the repository [vilinski/skills](https://github.com/vilinski/skills).
@@ -100,6 +150,14 @@ codex plugin marketplace add \
   vilinski/skills
 codex plugin add \
   revrs@vilinski
+```
+
+Antigravity (`agy`), converting the Claude Code plugin:
+
+```
+agy plugin import claude
+# or from a local checkout of vilinski/skills:
+agy plugin install /path/to/skills/plugins/revrs
 ```
 
 In Claude Code 2.1.275 or later, 1 step is sufficient:
@@ -327,7 +385,7 @@ raised it), `lenses`, `verdict`, `reason`, and:
 Every round keeps a full archive beside its input: composed prompts, each agent's verbatim output,
 findings after every stage, an event log and a manifest with per-agent and per-stage token usage.
 
-[skill/SKILL.md](skill/SKILL.md) is the caller skill for coding agents; [Install](#the-skill-for-claude-code-and-codex) tells how to get it.
+[skill/SKILL.md](skill/SKILL.md) is the caller skill for coding agents; [Install](#the-skill-for-claude-code-codex-and-agy) tells how to get it.
 
 MIT.
 
