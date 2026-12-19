@@ -62,23 +62,28 @@ state (`status`).
 ## How it works
 
 ```mermaid
-flowchart TD
-    S[Caller writes scope, goal and context into a round] --> F
+flowchart LR
+    Caller["`Your agent
+writes scope`"] --> Find
+
     subgraph revrs
-        F[find: roster of agents in parallel, each with its lenses] --> A[evidence check: each quoted line looked up in the file]
-        A --> Q{two agents reported in one file?}
-        Q -- yes --> G[dedupe: a model groups finding ids by root cause]
-        Q -- no --> P[findings pass through ungrouped]
-        G --> M[merge by id: text, location, severity and source boost computed]
-        M --> V
-        P --> V[verify: one agent per directory returns a verdict per finding]
-        V --> C[compare with the previous round: new, recurring, gone]
-        C --> R[report on stdout, full archive in the round]
+        direction LR
+        Find["`**1. Find**
+parallel CLIs + quote check`"]
+        --> Dedupe["`**2. Dedupe**
+group by root cause`"]
+        --> Verify["`**3. Verify**
+judge against code`"]
+        --> Compare["`**4. Compare**
+new, recurring, gone`"]
     end
-    R --> X{findings at or above the gate?}
-    X -- no --> D[done]
-    X -- yes --> FX[Caller fixes: failing test first, then the fix]
-    FX --> S
+
+    Compare --> Report["`JSON report
+on stdout`"]
+    Report -- findings --> Fix["`Your agent
+fixes + tests`"]
+    Fix -- next round --> Caller
+    Report -- clean --> Done(["Done"])
 ```
 
 1. **find** — the profile's roster runs in parallel, each agent carrying one or more lenses. Every
@@ -156,8 +161,6 @@ Antigravity (`agy`), converting the Claude Code plugin:
 
 ```
 agy plugin import claude
-# or from a local checkout of vilinski/skills:
-agy plugin install /path/to/skills/plugins/revrs
 ```
 
 In Claude Code 2.1.275 or later, 1 step is sufficient:
