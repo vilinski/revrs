@@ -114,7 +114,7 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
         // fails the run rather than degrading each group in turn.
         let (prompt, mut runner) = cfg.set.resolve_stage(cfg.profile, "verify").map_err(|e| format!("resolve verify stage: {e}"))?;
         let mut stage_note = String::new();
-        if let Some(next) = ctx.quota.resolve_initial(&runner, &cfg.cancel) {
+        if let Some(next) = ctx.quota.resolve_initial(&runner, &[], &cfg.cancel) {
             ctx.emit(Event::new(K_NOTE, "verify", format!("{runner} quota limited, falling back to {next}")));
             stage_note = format!("fallback: {next}");
             runner = next;
@@ -180,7 +180,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
         return fail(e);
     }
     let mut active = runner.clone();
-    if let Some(next) = ctx.quota.resolve_initial(&active, &ctx.cfg.cancel) {
+    if let Some(next) = ctx.quota.resolve_initial(&active, &[], &ctx.cfg.cancel) {
         ctx.emit(Event::new(K_NOTE, &agent, format!("{active} quota limited, falling back to {next}")));
         totals.lock().unwrap().note = format!("fallback: {next}");
         active = next;
@@ -214,7 +214,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
                     ctx.stagger.release();
                     return fail(f.reason);
                 }
-                match ctx.quota.on_rate_limit(&active, f.reset_at, &tried_groups, waits_done, &ctx.cfg.cancel) {
+                match ctx.quota.on_rate_limit(&active, &[], f.reset_at, &tried_groups, waits_done, &ctx.cfg.cancel) {
                     Recovery::Fallback(next) => {
                         ctx.emit(Event::new(K_NOTE, &agent, format!("{active} rate limited, falling back to {next}")));
                         totals.lock().unwrap().note = format!("fallback: {next}");

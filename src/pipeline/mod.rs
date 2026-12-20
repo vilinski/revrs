@@ -53,6 +53,7 @@ pub struct Config<'a> {
     pub max_wait: Duration,
     pub quota_threshold: f64,
     pub fallback_candidates: Vec<crate::prompt::Runner>,
+    pub allowed_executors: Vec<String>,
     /// Whether the executors append the narration contract; decides what the archived prompt holds.
     pub narrate: bool,
     pub stagger_delay: Duration,
@@ -282,6 +283,7 @@ pub fn run(cfg: &Config<'_>, tx: Sender<Event>) -> Result<Report, String> {
             cfg.max_wait,
             cfg.quota_threshold,
             cfg.fallback_candidates.clone(),
+            cfg.allowed_executors.clone(),
             cfg.no_check,
             cfg.workdir.clone(),
             cfg.preserve_api_key,

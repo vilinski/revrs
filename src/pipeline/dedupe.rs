@@ -68,7 +68,7 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
     // resolved through the profile, not the set: a profile may override which binary groups the findings
     let (stage, mut runner) = cfg.set.resolve_stage(cfg.profile, NAME).map_err(|e| format!("resolve dedupe stage: {e}"))?;
     let mut stage_note = String::new();
-    if let Some(next) = ctx.quota.resolve_initial(&runner, &cfg.cancel) {
+    if let Some(next) = ctx.quota.resolve_initial(&runner, &[], &cfg.cancel) {
         ctx.emit(Event::new(K_NOTE, NAME, format!("{runner} quota limited, falling back to {next}")));
         stage_note = format!("fallback: {next}");
         runner = next;
@@ -119,7 +119,7 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
                 if cfg.cancel.is_set() {
                     break f.reason;
                 }
-                match ctx.quota.on_rate_limit(&runner, f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
+                match ctx.quota.on_rate_limit(&runner, &[], f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
                     Recovery::Fallback(next) => {
                         ctx.emit(Event::new(K_NOTE, NAME, format!("{runner} rate limited, falling back to {next}")));
                         stage_run.executor = next.executor.clone();

@@ -125,7 +125,7 @@ pub struct Cli {
     /// progress on stderr: auto | full | brief (auto is brief unless stderr is a terminal); full also asks agents to narrate
     #[arg(long, global = true)]
     pub progress: Option<String>,
-    /// explicit fallback runner (<executor>[/<model>][:<effort>]) when --only or quota limits move agents or stages
+    /// explicit fallback runner(s), comma-separated (<executor>[/<model>][:<effort>]), tried in order when --only or quota limits move agents or stages
     #[arg(long, global = true)]
     pub fallback: Option<String>,
     /// what to do when a quota or rate limit is hit: fail | fallback | wait | auto
@@ -197,8 +197,8 @@ pub struct Knobs {
     pub hard_timeout: Duration,
     pub max_parallel: usize,
     pub verify_groups: usize,
-    /// explicit fallback runner when `--only` or quota limits move agents or stages
-    pub fallback: Option<crate::prompt::Runner>,
+    /// explicit fallback runners when `--only` or quota limits move agents or stages
+    pub fallbacks: Vec<crate::prompt::Runner>,
     pub on_limit: OnLimit,
     pub max_wait: Duration,
     pub quota_threshold: f64,
@@ -300,12 +300,13 @@ impl Knobs {
         let num = |name: &str| {
             values[name].trim().parse::<usize>().map_err(|_| format!("--{name}: {:?} is not a non-negative number", values[name]))
         };
-        let fallback = if values["fallback"].trim().is_empty() {
-            None
-        } else {
-            let run = crate::prompt::Runner::parse(&values["fallback"]).map_err(|e| format!("--fallback: {e}"))?;
-            if run.executor.is_empty() { None } else { Some(run) }
-        };
+        let mut fallbacks = Vec::new();
+        for raw in values["fallback"].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let run = crate::prompt::Runner::parse(raw).map_err(|e| format!("--fallback: {e}"))?;
+            if !run.executor.is_empty() {
+                fallbacks.push(run);
+            }
+        }
         let quota_threshold: f64 = values["quota-threshold"]
             .trim()
             .parse::<f64>()
@@ -317,7 +318,7 @@ impl Knobs {
             hard_timeout: dur("hard-timeout")?,
             max_parallel: num("max-parallel")?,
             verify_groups: num("verify-groups")?,
-            fallback,
+            fallbacks,
             on_limit: OnLimit::parse(&values["on-limit"])?,
             max_wait: dur("max-wait")?,
             quota_threshold,

@@ -118,7 +118,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
         src.stat.effort = next.effort.clone();
         *active = next;
     };
-    if let Some(next) = ctx.quota.resolve_initial(&active, &cfg.cancel) {
+    if let Some(next) = ctx.quota.resolve_initial(&active, &spec.fallbacks, &cfg.cancel) {
         ctx.emit(Event::new(K_NOTE, &spec.name, format!("{active} quota limited, falling back to {next}")));
         switch_runner(&mut src, &mut active, next);
     }
@@ -171,7 +171,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
                 if cfg.cancel.is_set() {
                     break f.reason;
                 }
-                match ctx.quota.on_rate_limit(&active, f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
+                match ctx.quota.on_rate_limit(&active, &spec.fallbacks, f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
                     Recovery::Fallback(next) => {
                         ctx.emit(Event::new(K_NOTE, &spec.name, format!("{active} rate limited, falling back to {next}")));
                         switch_runner(&mut src, &mut active, next);

@@ -55,6 +55,7 @@ pub struct QuotaGuard {
     max_wait: Duration,
     threshold: f64,
     candidates: Vec<Runner>,
+    allowed_executors: Vec<String>,
     no_check: bool,
     workdir: PathBuf,
     preserve_api_key: bool,
@@ -68,16 +69,27 @@ impl QuotaGuard {
         max_wait: Duration,
         threshold: f64,
         candidates: Vec<Runner>,
+        allowed_executors: Vec<String>,
         no_check: bool,
         workdir: PathBuf,
         preserve_api_key: bool,
     ) -> Self {
-        Self { policy, max_wait, threshold, candidates, no_check, workdir, preserve_api_key, state: Mutex::new(State::default()) }
+        Self {
+            policy,
+            max_wait,
+            threshold,
+            candidates,
+            allowed_executors,
+            no_check,
+            workdir,
+            preserve_api_key,
+            state: Mutex::new(State::default()),
+        }
     }
 
     /// Before starting an agent or stage, if its quota group is already known to be exhausted from
     /// an earlier thread in this run, switch immediately to a healthy fallback runner.
-    pub fn resolve_initial(&self, current: &Runner, cancel: &Cancel) -> Option<Runner> {
+    pub fn resolve_initial(&self, current: &Runner, extra_candidates: &[Runner], cancel: &Cancel) -> Option<Runner> {
         if !self.policy.allow_fallback() {
             return None;
         }
@@ -86,13 +98,14 @@ impl QuotaGuard {
         if !already_exhausted {
             return None;
         }
-        self.pick_healthy(&[group], cancel)
+        self.pick_healthy(extra_candidates, &[group], cancel)
     }
 
     /// Handles a rate-limited attempt on `current` and decides whether to fall back, wait, or give up.
     pub fn on_rate_limit(
         &self,
         current: &Runner,
+        extra_candidates: &[Runner],
         reset_at: Option<DateTime<Utc>>,
         tried_groups: &[String],
         waits_done: usize,
@@ -106,7 +119,7 @@ impl QuotaGuard {
             if !excluded.contains(&group) {
                 excluded.push(group.clone());
             }
-            if let Some(next) = self.pick_healthy(&excluded, cancel) {
+            if let Some(next) = self.pick_healthy(extra_candidates, &excluded, cancel) {
                 return Recovery::Fallback(next);
             }
         }
@@ -118,7 +131,7 @@ impl QuotaGuard {
             return Recovery::GiveUp(Some("quota limit persisted after waiting; giving up".into()));
         }
 
-        let (target, chosen_reset) = self.pick_wait_target(current, reset_at);
+        let (target, chosen_reset) = self.pick_wait_target(current, extra_candidates, reset_at);
         let wait = duration_until(chosen_reset);
         let remaining = self.remaining_wait_budget();
         if self.max_wait.is_zero() || wait > remaining {
@@ -160,10 +173,17 @@ impl QuotaGuard {
         self.max_wait.saturating_sub(self.state.lock().unwrap().elapsed_waited())
     }
 
-    fn pick_healthy(&self, excluded_groups: &[String], cancel: &Cancel) -> Option<Runner> {
-        for cand in &self.candidates {
+    fn is_allowed(&self, cand: &Runner) -> bool {
+        self.allowed_executors.is_empty() || self.allowed_executors.contains(&cand.executor)
+    }
+
+    fn pick_healthy(&self, extra_candidates: &[Runner], excluded_groups: &[String], cancel: &Cancel) -> Option<Runner> {
+        for cand in extra_candidates.iter().chain(&self.candidates) {
             if cancel.is_set() {
                 return None;
+            }
+            if !self.is_allowed(cand) {
+                continue;
             }
             let cg = quota_group(cand);
             if excluded_groups.iter().any(|g| g == &cg) {
@@ -198,16 +218,24 @@ impl QuotaGuard {
         queried
     }
 
-    fn pick_wait_target(&self, current: &Runner, current_reset: Option<DateTime<Utc>>) -> (Runner, Option<DateTime<Utc>>) {
+    fn pick_wait_target(
+        &self,
+        current: &Runner,
+        extra_candidates: &[Runner],
+        current_reset: Option<DateTime<Utc>>,
+    ) -> (Runner, Option<DateTime<Utc>>) {
         let st = self.state.lock().unwrap();
         let cur_group = quota_group(current);
         let cur_time = st.exhausted.get(&cur_group).copied().flatten().or(current_reset);
         if self.policy == OnLimit::Wait {
             return (current.clone(), cur_time);
         }
-        // In Auto mode, prefer whichever candidate quota group resets soonest.
+        // In Auto mode, prefer whichever allowed candidate quota group resets soonest.
         let mut best: (Runner, Option<DateTime<Utc>>) = (current.clone(), cur_time);
-        for cand in &self.candidates {
+        for cand in extra_candidates.iter().chain(&self.candidates) {
+            if !self.is_allowed(cand) {
+                continue;
+            }
             let cg = quota_group(cand);
             if let Some(Some(t)) = st.exhausted.get(&cg) {
                 if best.1.is_none_or(|b| *t < b) {
@@ -292,9 +320,17 @@ mod tests {
 
     #[test]
     fn fail_policy_never_recovers() {
-        let g =
-            QuotaGuard::new(OnLimit::Fail, Duration::from_secs(60), 100.0, vec![r("agy/gemini-4-neon:high")], true, PathBuf::new(), false);
-        assert_eq!(g.on_rate_limit(&r("agy/claude-opus-5-5:high"), None, &[], 0, &Cancel::new()), Recovery::GiveUp(None));
+        let g = QuotaGuard::new(
+            OnLimit::Fail,
+            Duration::from_secs(60),
+            100.0,
+            vec![r("agy/gemini-4-neon:high")],
+            vec![],
+            true,
+            PathBuf::new(),
+            false,
+        );
+        assert_eq!(g.on_rate_limit(&r("agy/claude-opus-5-5:high"), &[], None, &[], 0, &Cancel::new()), Recovery::GiveUp(None));
     }
 
     #[test]
@@ -304,41 +340,50 @@ mod tests {
             Duration::from_secs(60),
             100.0,
             vec![r("agy/gemini-4-neon:high"), r("codex/gpt-6.2-sol:high")],
+            vec![],
             true,
             PathBuf::new(),
             false,
         );
         let cancel = Cancel::new();
         let claude_agy = r("agy/claude-opus-5-5:high");
-        assert_eq!(g.resolve_initial(&claude_agy, &cancel), None);
-        assert_eq!(g.on_rate_limit(&claude_agy, None, &[], 0, &cancel), Recovery::Fallback(r("agy/gemini-4-neon:high")));
+        assert_eq!(g.resolve_initial(&claude_agy, &[], &cancel), None);
+        assert_eq!(g.on_rate_limit(&claude_agy, &[], None, &[], 0, &cancel), Recovery::Fallback(r("agy/gemini-4-neon:high")));
         // Subsequent agents on agy/claude-gpt skip straight to agy/gemini without another failing call
-        assert_eq!(g.resolve_initial(&claude_agy, &cancel), Some(r("agy/gemini-4-neon:high")));
+        assert_eq!(g.resolve_initial(&claude_agy, &[], &cancel), Some(r("agy/gemini-4-neon:high")));
         // If gemini also limits, falls back to codex; if codex limits, gives up
         assert_eq!(
-            g.on_rate_limit(&r("agy/gemini-4-neon:high"), None, &["agy/claude-gpt".into()], 0, &cancel),
+            g.on_rate_limit(&r("agy/gemini-4-neon:high"), &[], None, &["agy/claude-gpt".into()], 0, &cancel),
             Recovery::Fallback(r("codex/gpt-6.2-sol:high"))
         );
         assert_eq!(
-            g.on_rate_limit(&r("codex/gpt-6.2-sol:high"), None, &["agy/claude-gpt".into(), "agy/gemini".into()], 0, &cancel),
+            g.on_rate_limit(&r("codex/gpt-6.2-sol:high"), &[], None, &["agy/claude-gpt".into(), "agy/gemini".into()], 0, &cancel),
             Recovery::GiveUp(None)
         );
     }
 
     #[test]
     fn auto_waits_for_earliest_reset_when_all_fallbacks_exhausted_and_respects_max_wait() {
-        let g =
-            QuotaGuard::new(OnLimit::Auto, Duration::from_secs(120), 100.0, vec![r("agy/gemini-4-neon:high")], true, PathBuf::new(), false);
+        let g = QuotaGuard::new(
+            OnLimit::Auto,
+            Duration::from_secs(120),
+            100.0,
+            vec![r("agy/gemini-4-neon:high")],
+            vec![],
+            true,
+            PathBuf::new(),
+            false,
+        );
         let cancel = Cancel::new();
         let soon = Utc::now() + chrono::Duration::seconds(10);
         let later = Utc::now() + chrono::Duration::seconds(500);
         // Mark claude-gpt exhausted with later reset -> falls back to gemini
         assert_eq!(
-            g.on_rate_limit(&r("agy/claude-opus-5-5:high"), Some(later), &[], 0, &cancel),
+            g.on_rate_limit(&r("agy/claude-opus-5-5:high"), &[], Some(later), &[], 0, &cancel),
             Recovery::Fallback(r("agy/gemini-4-neon:high"))
         );
         // Now gemini hits limit with earlier reset -> picks Wait on gemini (10s <= 120s)
-        match g.on_rate_limit(&r("agy/gemini-4-neon:high"), Some(soon), &["agy/claude-gpt".into()], 0, &cancel) {
+        match g.on_rate_limit(&r("agy/gemini-4-neon:high"), &[], Some(soon), &["agy/claude-gpt".into()], 0, &cancel) {
             Recovery::Wait { runner, wait } => {
                 assert_eq!(runner, r("agy/gemini-4-neon:high"));
                 assert!(wait <= Duration::from_secs(15), "{wait:?}");
@@ -346,8 +391,8 @@ mod tests {
             other => panic!("expected Wait, got {other:?}"),
         }
         // Exceeding max-wait gives up with an explanation
-        let tight = QuotaGuard::new(OnLimit::Wait, Duration::from_secs(5), 100.0, vec![], true, PathBuf::new(), false);
-        match tight.on_rate_limit(&r("agy/claude-opus-5-5:high"), Some(later), &[], 0, &cancel) {
+        let tight = QuotaGuard::new(OnLimit::Wait, Duration::from_secs(5), 100.0, vec![], vec![], true, PathBuf::new(), false);
+        match tight.on_rate_limit(&r("agy/claude-opus-5-5:high"), &[], Some(later), &[], 0, &cancel) {
             Recovery::GiveUp(Some(msg)) => assert!(msg.contains("exceeds --max-wait"), "{msg}"),
             other => panic!("expected GiveUp with reason, got {other:?}"),
         }
@@ -357,7 +402,7 @@ mod tests {
     fn wait_cancels_immediately_on_signal() {
         let cancel = Cancel::new();
         cancel.cancel();
-        let g = QuotaGuard::new(OnLimit::Wait, Duration::from_secs(60), 100.0, vec![], true, PathBuf::new(), false);
+        let g = QuotaGuard::new(OnLimit::Wait, Duration::from_secs(60), 100.0, vec![], vec![], true, PathBuf::new(), false);
         let start = Instant::now();
         assert!(!g.wait(Duration::from_secs(30), &cancel, |_| {}));
         assert!(start.elapsed() < Duration::from_secs(1));

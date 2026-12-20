@@ -144,7 +144,7 @@ fn works<'a>(runner: &Runner, said: impl IntoIterator<Item = &'a check::Status>,
 /// `revrs check`: what the check before a review finds, without the review.
 fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
-    let (profile, _) = authored.only_with(&list(&cli.only), knobs.fallback.as_ref())?;
+    let (profile, _) = authored.only_with(&list(&cli.only), &knobs.fallbacks)?;
     let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
@@ -153,7 +153,7 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, threshold, &cancel);
     let checked = ask(&starts);
     let would_run = |only: &[String]| {
-        let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
+        let (moved, _) = authored.only_with(only, &knobs.fallbacks).ok()?;
         let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
         runners(cli, set, &moved, &roster, |_| false).ok()
     };
@@ -182,7 +182,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let rc = cli::resolve_context(cli, tasks_dir)?;
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
     let only_filter = list(&cli.only);
-    let (mut profile, mut stage_moves) = authored.only_with(&only_filter, knobs.fallback.as_ref())?;
+    let (mut profile, mut stage_moves) = authored.only_with(&only_filter, &knobs.fallbacks)?;
     let mut roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let watched = std::io::stderr().is_terminal();
     // Full progress also asks the model to narrate its work.
@@ -199,7 +199,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let cancel = interruptible()?;
     let threshold = knobs.quota_threshold;
     let fallback_candidates =
-        authored.fallback_candidates(knobs.fallback.as_ref(), |r| only_filter.is_empty() || only_filter.contains(&r.executor));
+        authored.fallback_candidates(&knobs.fallbacks, |r| only_filter.is_empty() || only_filter.contains(&r.executor));
     // checked before the round is claimed, so the same round can start once the cause is gone
     let mut preflight_statuses: Vec<check::Status> = Vec::new();
     if !cli.no_check {
@@ -277,6 +277,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         max_wait: knobs.max_wait,
         quota_threshold: threshold,
         fallback_candidates,
+        allowed_executors: only_filter,
         narrate,
         stagger_delay: STAGGER_DELAY,
         // the floor an agent waits before its one retry, jittered up to twice that: a relaunch in the same
@@ -388,7 +389,7 @@ fn preflight(
 
         if knobs.on_limit == cli::OnLimit::Fail || !all_quota {
             let would_run = |only: &[String]| {
-                let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
+                let (moved, _) = authored.only_with(only, &knobs.fallbacks).ok()?;
                 let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
                 runners(cli, set, &moved, &roster, &reused).ok()
             };
@@ -417,8 +418,7 @@ fn preflight(
             let is_healthy = |r: &Runner| {
                 statuses.iter().find(|s| s.executor == r.executor).is_some_and(|s| s.problem_for(&r.model, threshold).is_none())
             };
-            if let Some(target) = fallback_candidates.iter().find(|c| is_healthy(c)) {
-                let (moved_profile, extra_stage_moves) = profile.reroute("quota limited", is_healthy, Some(target))?;
+            if let Ok((moved_profile, extra_stage_moves)) = profile.reroute("quota limited", is_healthy, fallback_candidates) {
                 let moved_roster = set.roster(&moved_profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
                 return Ok(PreflightOutcome { profile: moved_profile, roster: moved_roster, stage_moves: extra_stage_moves, statuses });
             }
@@ -522,8 +522,10 @@ fn catalog(cli: &Cli, knobs: &Knobs, set: &Set) -> Value {
                 "roster": set.roster(p, &[]).unwrap_or_default(),
                 "stages": stages,
             });
-            if let Some(fb) = &p.fallback {
-                v["fallback"] = json!(fb);
+            if !p.fallbacks.is_empty() {
+                let mut models = vec![&p.runner];
+                models.extend(&p.fallbacks);
+                v["models"] = json!(models);
             }
             v
         })

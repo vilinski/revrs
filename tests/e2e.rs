@@ -1092,3 +1092,39 @@ fn quota_threshold_and_stderr_quota_group_summary() {
     assert!(!stdout.contains("quota groups:"), "summary must never go to stdout");
     assert!(err.contains("quota groups: agy/gemini (2 agents, 2 stages; 30% used)"), "{err}");
 }
+
+#[test]
+fn profile_models_list_falls_back_in_order() {
+    let b = Bench::new("models-chain");
+    b.profile(
+        "---\n\
+         models:\n\
+           - claude/opus:high\n\
+           - agy/gemini-4-neon:high\n\
+           - codex/gpt-6.2-sol:high\n\
+         agents:\n\
+           - {name: bugs, lenses: [bugs]}\n\
+         ---\n",
+    );
+    // 1. claude exhausted -> falls back to 2nd entry (agy/gemini-4-neon:high)
+    b.round("01");
+    let env = b.on_path(&["claude", "agy", "codex"], &[("FAKE_CLAUDE_WEEK", "100"), ("FAKE_AGY_GEMINI_5H", "0")]);
+    let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "auto"], &env_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["sources"]["agents"][0]["executor"], "agy");
+    assert_eq!(rep["sources"]["agents"][0]["requested_model"], "gemini-4-neon");
+
+    // 2. both claude AND agy/gemini exhausted -> falls back to 3rd entry (codex/gpt-6.2-sol:high)
+    b.round("02");
+    let env2 = b.on_path(&["claude", "agy", "codex"], &[("FAKE_CLAUDE_WEEK", "100"), ("FAKE_AGY_GEMINI_5H", "100")]);
+    let env2_ref: Vec<(&str, &str)> = env2.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = b.cmd(&["--task", "pr-1", "--round", "02", "--profile", "focused", "--on-limit", "auto"], &env2_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["sources"]["agents"][0]["executor"], "codex");
+    assert_eq!(rep["sources"]["agents"][0]["requested_model"], "gpt-6.2-sol");
+}
