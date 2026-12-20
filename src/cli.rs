@@ -91,6 +91,9 @@ pub struct Cli {
     /// progress on stderr: auto | full | brief (auto is brief unless stderr is a terminal); full also asks agents to narrate
     #[arg(long, global = true)]
     pub progress: Option<String>,
+    /// explicit fallback runner (<executor>[/<model>][:<effort>]) when --only or quota limits move agents or stages
+    #[arg(long, global = true)]
+    pub fallback: Option<String>,
 
     /// how long an agent waits before its one retry; a test seam, not a tuning knob
     #[arg(long, global = true, hide = true, default_value = "5s")]
@@ -124,7 +127,7 @@ pub enum Cmd {
 
 /// Every INI-backed knob: its name, built-in value and accepted vocabulary (empty accepts anything the
 /// type parses). One table, so the flag set, the config file and `revrs config` cannot disagree.
-const KNOBS: [(&str, &str, &[&str]); 11] = [
+const KNOBS: [(&str, &str, &[&str]); 12] = [
     ("idle-timeout", "2m", &[]),
     ("hard-timeout", "20m", &[]),
     ("max-parallel", "6", &[]),
@@ -136,6 +139,7 @@ const KNOBS: [(&str, &str, &[&str]); 11] = [
     ("fail-on", "minor", &["minor", "major", "critical"]),
     ("verify-floor", "none", &["none", "major", "critical"]),
     ("progress", "auto", &["auto", "full", "brief"]),
+    ("fallback", "", &[]),
 ];
 
 /// The runtime knobs as resolved, with the layer that supplied each.
@@ -147,6 +151,8 @@ pub struct Knobs {
     pub hard_timeout: Duration,
     pub max_parallel: usize,
     pub verify_groups: usize,
+    /// explicit fallback runner when `--only` or quota limits move agents or stages
+    pub fallback: Option<crate::prompt::Runner>,
     /// ./.revrs, absent when it does not exist or is the same directory as the user layer
     pub project_dir: Option<PathBuf>,
     /// --config-dir, or ~/.config/revrs
@@ -181,7 +187,7 @@ impl Knobs {
         // one directory loaded as two layers would make the layer origins wrong
         let project_dir = (project.is_dir() && !same(&project, &user_dir)).then_some(project);
 
-        let flags: [(&str, &Option<String>); 11] = [
+        let flags: [(&str, &Option<String>); 12] = [
             ("idle-timeout", &cli.idle_timeout),
             ("hard-timeout", &cli.hard_timeout),
             ("max-parallel", &cli.max_parallel),
@@ -193,6 +199,7 @@ impl Knobs {
             ("fail-on", &cli.fail_on),
             ("verify-floor", &cli.verify_floor),
             ("progress", &cli.progress),
+            ("fallback", &cli.fallback),
         ];
         let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
         let mut origins: BTreeMap<&'static str, &'static str> = BTreeMap::new();
@@ -241,11 +248,18 @@ impl Knobs {
         let num = |name: &str| {
             values[name].trim().parse::<usize>().map_err(|_| format!("--{name}: {:?} is not a non-negative number", values[name]))
         };
+        let fallback = if values["fallback"].trim().is_empty() {
+            None
+        } else {
+            let run = crate::prompt::Runner::parse(&values["fallback"]).map_err(|e| format!("--fallback: {e}"))?;
+            if run.executor.is_empty() { None } else { Some(run) }
+        };
         Ok(Knobs {
             idle_timeout: dur("idle-timeout")?,
             hard_timeout: dur("hard-timeout")?,
             max_parallel: num("max-parallel")?,
             verify_groups: num("verify-groups")?,
+            fallback,
             values,
             origins,
             project_dir,

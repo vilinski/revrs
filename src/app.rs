@@ -142,7 +142,7 @@ fn works<'a>(runner: &Runner, said: impl IntoIterator<Item = &'a check::Status>)
 /// `revrs check`: what the check before a review finds, without the review.
 fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
-    let (profile, _) = authored.only(&list(&cli.only))?;
+    let (profile, _) = authored.only_with(&list(&cli.only), knobs.fallback.as_ref())?;
     let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
@@ -150,7 +150,7 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, 100.0, &cancel);
     let checked = ask(&starts);
     let would_run = |only: &[String]| {
-        let (moved, _) = authored.only(only).ok()?;
+        let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
         let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
         runners(cli, set, &moved, &roster, |_| false).ok()
     };
@@ -178,7 +178,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let (task_name, round) = (cli.task.clone().ok_or("--task is required")?, cli.round.clone().unwrap_or_default());
     let rc = cli::resolve_context(cli, tasks_dir)?;
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
-    let (profile, stage_moves) = authored.only(&list(&cli.only))?;
+    let (profile, stage_moves) = authored.only_with(&list(&cli.only), knobs.fallback.as_ref())?;
     let profile = &profile;
     let roster = set.roster(profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let watched = std::io::stderr().is_terminal();
@@ -194,7 +194,10 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let moves = roster
         .iter()
         .filter(|a| cached(&a.name).is_none() && !a.moved_from.is_empty())
-        .map(|a| format!("agent {}: {} skipped by --only, runs on {}", a.name, a.moved_from, a.runner))
+        .map(|a| {
+            let reason = if a.moved_reason.is_empty() { "skipped by --only" } else { a.moved_reason.as_str() };
+            format!("agent {}: {} {reason}, runs on {}", a.name, a.moved_from, a.runner)
+        })
         .chain(roster.iter().filter_map(|a| cached(&a.name).map(|s| format!("agent {} reused from {}", a.name, s.reused_from))))
         .chain(stage_moves)
         .collect();
@@ -209,7 +212,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         let ask = |runners: &[Runner]| check::executors(runners, &rc.workdir, cli.preserve_api_key, 100.0, &cancel);
         let checked = ask(&starts);
         let would_run = |only: &[String]| {
-            let (moved, _) = authored.only(only).ok()?;
+            let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
             let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
             runners(cli, set, &moved, &roster, |name| cached(name).is_some()).ok()
         };
@@ -364,13 +367,17 @@ fn catalog(cli: &Cli, knobs: &Knobs, set: &Set) -> Value {
                     Some(v)
                 })
                 .collect();
-            json!({
+            let mut v = json!({
                 "name": p.name,
                 "description": p.description,
                 "runner": p.runner,
                 "roster": set.roster(p, &[]).unwrap_or_default(),
                 "stages": stages,
-            })
+            });
+            if let Some(fb) = &p.fallback {
+                v["fallback"] = json!(fb);
+            }
+            v
         })
         .collect();
     let lenses: Vec<Value> = set.lenses().map(|(name, d)| json!({"name": name, "description": d.description})).collect();

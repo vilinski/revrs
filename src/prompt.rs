@@ -105,9 +105,12 @@ pub struct AgentSpec {
     pub lenses: Vec<String>,
     #[serde(flatten)]
     pub runner: Runner,
-    /// The runner the profile named, when `--only` moved this agent off it.
+    /// The runner the profile named, when `--only` or quota fallback moved this agent off it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub moved_from: String,
+    /// Why this agent moved, for stderr/event notes.
+    #[serde(skip)]
+    pub moved_reason: String,
 }
 
 impl AgentSpec {
@@ -146,6 +149,8 @@ struct ProfileYaml {
     /// Hides a built-in profile: the file wins its path and then takes the profile out of the tree.
     disabled: bool,
     model: String,
+    /// Optional explicit fallback runner when `--only` or a quota limit moves agents or stages.
+    fallback: String,
     agents: Vec<AgentYaml>,
     stages: BTreeMap<String, String>,
 }
@@ -179,20 +184,53 @@ pub struct Profile {
     pub description: String,
     pub body: String,
     pub runner: Runner,
+    /// Explicit fallback runner authored on the profile, if any.
+    pub fallback: Option<Runner>,
     extends: String,
     agents: Vec<AgentSpec>,
     stages: BTreeMap<String, Runner>,
-    /// The runner the profile named, when `--only` moved its own runner off it: the `--lenses` agent runs there.
+    /// The runner the profile named, when `--only` or quota fallback moved its own runner off it: the `--lenses` agent runs there.
     moved_from: String,
+    moved_reason: String,
 }
 
 impl Profile {
-    /// This profile with every runner on an executor outside `only` moved to one on an executor inside
-    /// it: the profile's own runner when that is kept, else the first agent or stage runner that is. The
-    /// whole runner moves, since a model never crosses binaries. An agent keeps its name and lenses, so
-    /// what it looks for, and how rounds compare, stay the same; it carries the runner it left in
-    /// `moved_from`. Also returns one line per stage that moved. Errs when nothing here is kept.
+    /// Ordered, deduplicated fallback candidates satisfying `allowed`:
+    /// 1. explicit CLI/config fallback,
+    /// 2. explicit profile `fallback:`,
+    /// 3. profile runners outside scarce third-party `agy` quota groups,
+    /// 4. any remaining profile runners.
+    pub fn fallback_candidates(&self, extra_fallback: Option<&Runner>, allowed: impl Fn(&Runner) -> bool) -> Vec<Runner> {
+        let mut out: Vec<Runner> = Vec::new();
+        let mut push = |r: &Runner| {
+            if !r.executor.is_empty() && allowed(r) && !out.contains(r) {
+                out.push(r.clone());
+            }
+        };
+        if let Some(r) = extra_fallback {
+            push(r);
+        }
+        if let Some(r) = &self.fallback {
+            push(r);
+        }
+        for r in self.runners() {
+            if !crate::check::is_agy_third_party(r) {
+                push(r);
+            }
+        }
+        for r in self.runners() {
+            push(r);
+        }
+        out
+    }
+
+    /// This profile with every runner on an executor outside `only` moved to a safe kept runner.
     pub fn only(&self, only: &[String]) -> Result<(Profile, Vec<String>), String> {
+        self.only_with(only, None)
+    }
+
+    /// Like [`Profile::only`], also considering an explicit fallback runner (e.g. from `--fallback` or config).
+    pub fn only_with(&self, only: &[String], fallback: Option<&Runner>) -> Result<(Profile, Vec<String>), String> {
         if only.is_empty() {
             return Ok((self.clone(), vec![]));
         }
@@ -200,25 +238,43 @@ impl Profile {
             return Err(format!("--only: unknown executor {e:?}, want one of {EXECUTORS:?}"));
         }
         let kept = |r: &Runner| only.contains(&r.executor);
+        self.reroute("skipped by --only", kept, fallback)
+            .map_err(|_| format!("--only {}: profile {} runs nothing on it to move the rest to", only.join(","), self.name))
+    }
+
+    /// Moves every runner for which `keep` returns false onto the safest candidate for which `keep`
+    /// returns true. Preserves agent names, lenses, and existing `moved_from` provenance.
+    pub fn reroute(
+        &self,
+        reason: &str,
+        keep: impl Fn(&Runner) -> bool,
+        fallback: Option<&Runner>,
+    ) -> Result<(Profile, Vec<String>), String> {
+        let target = self
+            .fallback_candidates(fallback, &keep)
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("profile {}: no healthy fallback runner available", self.name))?;
         let mut p = self.clone();
-        let target = p
-            .runners_mut()
-            .find(|r| kept(r))
-            .map(|r| r.clone())
-            .ok_or_else(|| format!("--only {}: profile {} runs nothing on it to move the rest to", only.join(","), self.name))?;
         let stages = STAGES
             .iter()
             .map(|s| (s, self.stages.get(*s).unwrap_or(&self.runner)))
-            .filter(|(_, r)| !kept(r))
-            .map(|(s, r)| format!("stage {s}: {r} skipped by --only, runs on {target}"))
+            .filter(|(_, r)| !keep(r))
+            .map(|(s, r)| format!("stage {s}: {r} {reason}, runs on {target}"))
             .collect();
-        if !kept(&p.runner) {
-            p.moved_from = p.runner.to_string();
+        if !keep(&p.runner) {
+            if p.moved_from.is_empty() {
+                p.moved_from = p.runner.to_string();
+            }
+            p.moved_reason = reason.to_string();
         }
-        for a in p.agents.iter_mut().filter(|a| !kept(&a.runner)) {
-            a.moved_from = a.runner.to_string();
+        for a in p.agents.iter_mut().filter(|a| !keep(&a.runner)) {
+            if a.moved_from.is_empty() {
+                a.moved_from = a.runner.to_string();
+            }
+            a.moved_reason = reason.to_string();
         }
-        for r in p.runners_mut().filter(|r| !kept(r)) {
+        for r in p.runners_mut().filter(|r| !keep(r)) {
             *r = target.clone();
         }
         Ok((p, stages))
@@ -229,7 +285,7 @@ impl Profile {
         std::iter::once(&self.runner).chain(self.agents.iter().map(|a| &a.runner)).chain(self.stages.values())
     }
 
-    /// Every runner the profile names, in the order `only` picks a target from: its own, each agent's, each stage's.
+    /// Every runner the profile names, in the order `only` scans: its own, each agent's, each stage's.
     fn runners_mut(&mut self) -> impl Iterator<Item = &mut Runner> {
         std::iter::once(&mut self.runner).chain(self.agents.iter_mut().map(|a| &mut a.runner)).chain(self.stages.values_mut())
     }
@@ -393,6 +449,7 @@ impl Set {
             lenses: lens_override.to_vec(),
             runner: profile.runner.clone(),
             moved_from: profile.moved_from.clone(),
+            moved_reason: profile.moved_reason.clone(),
         };
         spec.validate(&self.lenses).map_err(|e| format!("lens override: {e}"))?;
         Ok(vec![spec])
@@ -535,15 +592,26 @@ fn parse_profile(name: &str, meta: &str, body: String) -> Result<Option<Profile>
         // completed here, as an agent is, so moving the profile runner later cannot change a stage left in place
         stages.insert(stage, run.or(&base));
     }
+    let fallback = if fm.fallback.trim().is_empty() {
+        None
+    } else {
+        let run = Runner::parse(&fm.fallback).map_err(|e| format!("profile {name}: fallback: {e}"))?;
+        if run.executor.is_empty() {
+            return Err(format!("profile {name}: fallback: empty runner, want <binary>[/<model>][:<effort>]"));
+        }
+        Some(run.or(&base))
+    };
     Ok(Some(Profile {
         name: name.to_string(),
         description: fm.description,
         body,
         runner: base,
+        fallback,
         extends: fm.extends,
         agents,
         stages,
         moved_from: String::new(),
+        moved_reason: String::new(),
     }))
 }
 
@@ -714,5 +782,62 @@ mod tests {
         std::fs::write(tmp.join("lenses/bad.md"), "---\nmodel: claude\n---\nx").unwrap();
         assert!(Set::load(Some(&tmp), None).is_err(), "a key from another file kind is rejected");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn only_avoids_scarce_agy_third_party_runner_and_respects_explicit_fallback() {
+        let yaml = "\
+model: agy/claude-opus-5-5:high
+agents:
+  - {name: bugs+intent, lenses: [bugs, intent]}
+  - {name: conventions+quality, lenses: [conventions, quality], model: agy/gemini-4-neon:high}
+  - {name: adversarial-codex, lenses: [adversarial], model: codex/gpt-6.2-sol:high}
+stages:
+  verify: codex/gpt-6.2-sol:high
+";
+        let p = parse_profile("plus", yaml, String::new()).unwrap().unwrap();
+        let (moved, notes) = p.only(&["agy".into()]).unwrap();
+        // adversarial-codex and verify must NOT pile onto agy/claude-opus-5-5:high when agy/gemini-4-neon:high is kept
+        let adv = moved.agents.iter().find(|a| a.name == "adversarial-codex").unwrap();
+        assert_eq!(adv.runner.to_string(), "agy/gemini-4-neon:high");
+        assert_eq!(adv.moved_from, "codex/gpt-6.2-sol:high");
+        assert_eq!(moved.stages["verify"].to_string(), "agy/gemini-4-neon:high");
+        assert!(notes.iter().any(|n| n.contains("stage verify:") && n.contains("agy/gemini-4-neon:high")), "{notes:?}");
+        // bugs+intent was already on agy and stays untouched
+        let bugs = moved.agents.iter().find(|a| a.name == "bugs+intent").unwrap();
+        assert_eq!(bugs.runner.to_string(), "agy/claude-opus-5-5:high");
+        assert!(bugs.moved_from.is_empty());
+
+        // Explicit profile fallback wins over scanning profile runners
+        let with_fb = format!("fallback: agy/gemini-4-neon:medium\n{yaml}");
+        let p_fb = parse_profile("plus", &with_fb, String::new()).unwrap().unwrap();
+        let (moved_fb, _) = p_fb.only(&["agy".into()]).unwrap();
+        assert_eq!(moved_fb.agents.iter().find(|a| a.name == "adversarial-codex").unwrap().runner.to_string(), "agy/gemini-4-neon:medium");
+
+        // CLI/config fallback overrides profile fallback when allowed, and is ignored when outside --only
+        let cli_fb = Runner::parse("agy/gemini-4-flash:low").unwrap();
+        let (moved_cli, _) = p_fb.only_with(&["agy".into()], Some(&cli_fb)).unwrap();
+        assert_eq!(moved_cli.agents.iter().find(|a| a.name == "adversarial-codex").unwrap().runner.to_string(), "agy/gemini-4-flash:low");
+        let codex_fb = Runner::parse("codex/gpt-6.2-sol:low").unwrap();
+        let (moved_ignored, _) = p_fb.only_with(&["agy".into()], Some(&codex_fb)).unwrap();
+        assert_eq!(
+            moved_ignored.agents.iter().find(|a| a.name == "adversarial-codex").unwrap().runner.to_string(),
+            "agy/gemini-4-neon:medium"
+        );
+
+        // When only third-party agy runners exist, --only agy still falls back to them
+        let claude_only =
+            "model: agy/claude-opus-5-5:high\nagents:\n  - {name: a, lenses: [bugs]}\n  - {name: b, lenses: [bugs], model: codex}\n";
+        let p_co = parse_profile("co", claude_only, String::new()).unwrap().unwrap();
+        let (moved_co, _) = p_co.only(&["agy".into()]).unwrap();
+        assert_eq!(moved_co.agents[1].runner.to_string(), "agy/claude-opus-5-5:high");
+
+        // Quota-aware reroute moves only exhausted runners (agy/claude-gpt) while keeping healthy runners untouched
+        let (rerouted, stage_notes) = p.reroute("quota limited", |r| !crate::check::is_agy_third_party(r), None).unwrap();
+        assert_eq!(rerouted.runner.to_string(), "agy/gemini-4-neon:high");
+        assert_eq!(rerouted.agents[0].runner.to_string(), "agy/gemini-4-neon:high");
+        assert_eq!(rerouted.agents[0].moved_from, "agy/claude-opus-5-5:high");
+        assert_eq!(rerouted.agents[2].runner.to_string(), "codex/gpt-6.2-sol:high", "healthy codex agent stays put");
+        assert!(stage_notes.iter().any(|n| n.contains("stage dedupe:") && n.contains("quota limited")));
     }
 }
