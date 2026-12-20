@@ -134,6 +134,9 @@ pub struct Cli {
     /// maximum total time to wait for quota resets under --on-limit wait|auto (e.g. 6h, 30m, 0)
     #[arg(long, global = true)]
     pub max_wait: Option<String>,
+    /// preflight quota threshold in percent (1-100); block or fall back once a window reaches this used share
+    #[arg(long, global = true)]
+    pub quota_threshold: Option<String>,
 
     /// how long an agent waits before its one retry; a test seam, not a tuning knob
     #[arg(long, global = true, hide = true, default_value = "5s")]
@@ -167,7 +170,7 @@ pub enum Cmd {
 
 /// Every INI-backed knob: its name, built-in value and accepted vocabulary (empty accepts anything the
 /// type parses). One table, so the flag set, the config file and `revrs config` cannot disagree.
-const KNOBS: [(&str, &str, &[&str]); 14] = [
+const KNOBS: [(&str, &str, &[&str]); 15] = [
     ("idle-timeout", "2m", &[]),
     ("hard-timeout", "20m", &[]),
     ("max-parallel", "6", &[]),
@@ -182,6 +185,7 @@ const KNOBS: [(&str, &str, &[&str]); 14] = [
     ("fallback", "", &[]),
     ("on-limit", "fail", &["fail", "fallback", "wait", "auto"]),
     ("max-wait", "6h", &[]),
+    ("quota-threshold", "90", &[]),
 ];
 
 /// The runtime knobs as resolved, with the layer that supplied each.
@@ -197,6 +201,7 @@ pub struct Knobs {
     pub fallback: Option<crate::prompt::Runner>,
     pub on_limit: OnLimit,
     pub max_wait: Duration,
+    pub quota_threshold: f64,
     /// ./.revrs, absent when it does not exist or is the same directory as the user layer
     pub project_dir: Option<PathBuf>,
     /// --config-dir, or ~/.config/revrs
@@ -231,7 +236,7 @@ impl Knobs {
         // one directory loaded as two layers would make the layer origins wrong
         let project_dir = (project.is_dir() && !same(&project, &user_dir)).then_some(project);
 
-        let flags: [(&str, &Option<String>); 14] = [
+        let flags: [(&str, &Option<String>); 15] = [
             ("idle-timeout", &cli.idle_timeout),
             ("hard-timeout", &cli.hard_timeout),
             ("max-parallel", &cli.max_parallel),
@@ -246,6 +251,7 @@ impl Knobs {
             ("fallback", &cli.fallback),
             ("on-limit", &cli.on_limit),
             ("max-wait", &cli.max_wait),
+            ("quota-threshold", &cli.quota_threshold),
         ];
         let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
         let mut origins: BTreeMap<&'static str, &'static str> = BTreeMap::new();
@@ -300,6 +306,12 @@ impl Knobs {
             let run = crate::prompt::Runner::parse(&values["fallback"]).map_err(|e| format!("--fallback: {e}"))?;
             if run.executor.is_empty() { None } else { Some(run) }
         };
+        let quota_threshold: f64 = values["quota-threshold"]
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && (1.0..=100.0).contains(v))
+            .ok_or_else(|| format!("--quota-threshold: {:?} must be a number between 1 and 100", values["quota-threshold"]))?;
         Ok(Knobs {
             idle_timeout: dur("idle-timeout")?,
             hard_timeout: dur("hard-timeout")?,
@@ -308,6 +320,7 @@ impl Knobs {
             fallback,
             on_limit: OnLimit::parse(&values["on-limit"])?,
             max_wait: dur("max-wait")?,
+            quota_threshold,
             values,
             origins,
             project_dir,
@@ -468,8 +481,14 @@ mod tests {
         std::fs::write(tmp.join("config"), "").unwrap();
         let bad = Cli::parse_from(["revrs", "--config-dir", tmp.to_str().unwrap(), "--verify-floor", "minor"]);
         assert!(Knobs::resolve(&bad).is_err());
+        for bad_thresh in ["0", "101", "abc", "-5"] {
+            let flag = format!("--quota-threshold={bad_thresh}");
+            let bad = Cli::parse_from(["revrs", "--config-dir", tmp.to_str().unwrap(), &flag]);
+            assert!(Knobs::resolve(&bad).is_err(), "{bad_thresh}");
+        }
         let k = Knobs::resolve(&Cli::parse_from(["revrs", "--config-dir", tmp.to_str().unwrap()])).unwrap();
         assert_eq!(k.quiet_idle(), QUIET_IDLE);
+        assert_eq!(k.quota_threshold, 90.0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

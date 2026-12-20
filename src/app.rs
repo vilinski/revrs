@@ -149,7 +149,7 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
     let workdir = cli::resolve_workdir(cli.workdir.as_deref())?;
-    let threshold = 100.0;
+    let threshold = knobs.quota_threshold;
     let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, threshold, &cancel);
     let checked = ask(&starts);
     let would_run = |only: &[String]| {
@@ -197,31 +197,43 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     // resolved before this round is claimed, so the round being written is never in its own inventory
     let prior = archive::prior_rounds(&rc.task_dir).map_err(|e| format!("read prior rounds: {e}"))?;
     let cancel = interruptible()?;
-    let threshold = 100.0;
+    let threshold = knobs.quota_threshold;
     let fallback_candidates =
         authored.fallback_candidates(knobs.fallback.as_ref(), |r| only_filter.is_empty() || only_filter.contains(&r.executor));
     // checked before the round is claimed, so the same round can start once the cause is gone
+    let mut preflight_statuses: Vec<check::Status> = Vec::new();
     if !cli.no_check {
         // a round that cannot be claimed says so itself: the message below calls the round unused
         archive::free(&rc.task_dir.join(&round))?;
-        let (next_profile, next_roster, extra_moves) =
+        let out =
             preflight(cli, knobs, set, authored, profile, roster, &fallback_candidates, &rc.workdir, &round, threshold, &cancel, |name| {
                 cached(name).is_some()
             })?;
-        profile = next_profile;
-        roster = next_roster;
-        stage_moves.extend(extra_moves);
+        profile = out.profile;
+        roster = out.roster;
+        stage_moves.extend(out.stage_moves);
+        preflight_statuses = out.statuses;
     }
-    let moves = roster
-        .iter()
-        .filter(|a| cached(&a.name).is_none() && !a.moved_from.is_empty())
-        .map(|a| {
-            let reason = if a.moved_reason.is_empty() { "skipped by --only" } else { a.moved_reason.as_str() };
-            format!("agent {}: {} {reason}, runs on {}", a.name, a.moved_from, a.runner)
-        })
-        .chain(roster.iter().filter_map(|a| cached(&a.name).map(|s| format!("agent {} reused from {}", a.name, s.reused_from))))
-        .chain(stage_moves)
-        .collect();
+    let active_agent_runners: Vec<Runner> = roster.iter().filter(|a| cached(&a.name).is_none()).map(|a| a.runner.clone()).collect();
+    let mut active_stage_runners: Vec<Runner> = Vec::new();
+    for (stage, skipped) in [("dedupe", cli.no_dedupe || roster.len() < 2), ("verify", cli.no_verify)] {
+        if !skipped {
+            active_stage_runners.push(set.resolve_stage(&profile, stage)?.1);
+        }
+    }
+    let mut moves: Vec<String> =
+        check::quota_summary(&active_agent_runners, &active_stage_runners, &preflight_statuses).into_iter().collect();
+    moves.extend(
+        roster
+            .iter()
+            .filter(|a| cached(&a.name).is_none() && !a.moved_from.is_empty())
+            .map(|a| {
+                let reason = if a.moved_reason.is_empty() { "skipped by --only" } else { a.moved_reason.as_str() };
+                format!("agent {}: {} {reason}, runs on {}", a.name, a.moved_from, a.runner)
+            })
+            .chain(roster.iter().filter_map(|a| cached(&a.name).map(|s| format!("agent {} reused from {}", a.name, s.reused_from))))
+            .chain(stage_moves),
+    );
     let profile = &profile;
     let arc = Archive::new(tasks_dir, &task_name, &round).map_err(|e| format!("open run archive: {e}"))?;
 
@@ -322,6 +334,13 @@ fn list(values: &[String]) -> Vec<String> {
     values.iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
 }
 
+struct PreflightOutcome {
+    profile: Profile,
+    roster: Vec<AgentSpec>,
+    stage_moves: Vec<String>,
+    statuses: Vec<check::Status>,
+}
+
 /// Runs preflight executor checks before the round is claimed. Under `on-limit = fallback | wait | auto`,
 /// quota-blocked runners are transparently rerouted to healthy candidates or waited out until reset;
 /// non-quota problems (not installed, not signed in) always fail immediately.
@@ -339,7 +358,7 @@ fn preflight(
     threshold: f64,
     cancel: &Cancel,
     reused: impl Fn(&str) -> bool,
-) -> Result<(Profile, Vec<AgentSpec>, Vec<String>), String> {
+) -> Result<PreflightOutcome, String> {
     const MAX_WAIT_PASSES: usize = 5;
     let mut wait_spent = std::time::Duration::ZERO;
     let mut wait_passes = 0usize;
@@ -353,7 +372,7 @@ fn preflight(
         }
         let problems: Vec<String> = checked.iter().filter_map(|s| s.problem.as_ref().map(|p| format!("{}: {p}", s.executor))).collect();
         if problems.is_empty() {
-            return Ok((profile, roster, vec![]));
+            return Ok(PreflightOutcome { profile, roster, stage_moves: vec![], statuses: checked });
         }
 
         // Check whether every failing runner is blocked strictly by a quota limit (never wait or
@@ -401,7 +420,7 @@ fn preflight(
             if let Some(target) = fallback_candidates.iter().find(|c| is_healthy(c)) {
                 let (moved_profile, extra_stage_moves) = profile.reroute("quota limited", is_healthy, Some(target))?;
                 let moved_roster = set.roster(&moved_profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
-                return Ok((moved_profile, moved_roster, extra_stage_moves));
+                return Ok(PreflightOutcome { profile: moved_profile, roster: moved_roster, stage_moves: extra_stage_moves, statuses });
             }
         }
 

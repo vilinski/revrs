@@ -111,6 +111,56 @@ pub fn quota_group(runner: &Runner) -> String {
     }
 }
 
+/// Formats a concise one-line summary of how many agents and stages will hit each quota group,
+/// including peak observed usage from preflight `statuses` when available.
+pub fn quota_summary(agent_runners: &[Runner], stage_runners: &[Runner], statuses: &[Status]) -> Option<String> {
+    use std::collections::BTreeMap;
+    let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for r in agent_runners {
+        counts.entry(quota_group(r)).or_default().0 += 1;
+    }
+    for r in stage_runners {
+        counts.entry(quota_group(r)).or_default().1 += 1;
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = counts
+        .into_iter()
+        .map(|(group, (agents, stages))| {
+            let mut bits = Vec::new();
+            if agents > 0 {
+                bits.push(format!("{agents} {}", if agents == 1 { "agent" } else { "agents" }));
+            }
+            if stages > 0 {
+                bits.push(format!("{stages} {}", if stages == 1 { "stage" } else { "stages" }));
+            }
+            let used = max_used_for_group(&group, statuses).map(|pct| format!("; {:.0}% used", pct)).unwrap_or_default();
+            format!("{group} ({}{used})", bits.join(", "))
+        })
+        .collect();
+    Some(format!("quota groups: {}", parts.join(", ")))
+}
+
+fn max_used_for_group(group: &str, statuses: &[Status]) -> Option<f64> {
+    let executor = group.split('/').next().unwrap_or(group);
+    let st = statuses.iter().find(|s| s.executor == executor)?;
+    let relevant = st.limits.iter().filter(|l| match group {
+        "agy/gemini" => agy_usage_group(l.window.split_once(", ").map(|(g, _)| g).unwrap_or(&l.window)) == AgyGroup::Gemini,
+        "agy/claude-gpt" => agy_usage_group(l.window.split_once(", ").map(|(g, _)| g).unwrap_or(&l.window)) == AgyGroup::ClaudeGpt,
+        "claude" => match l.window.split_once('(') {
+            Some((_, scope)) => scope.starts_with("all models"),
+            None => true,
+        },
+        "claude/fable" => match l.window.split_once('(') {
+            Some((_, scope)) => scope.starts_with("all models") || scope.to_ascii_lowercase().contains("fable"),
+            None => true,
+        },
+        _ => true,
+    });
+    relevant.map(|l| l.used_percent).reduce(f64::max)
+}
+
 /// What one executor said about itself.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
@@ -712,5 +762,30 @@ mod tests {
         assert_eq!(parse_reset_in("no duration here"), None);
         assert!(parse_reset_at("five_hour limit reached, resets 2026-12-20 17:26 +01:00").is_some());
         assert!(parse_reset_at("try again at Dec 10th, 2026 8:48 AM.").is_some());
+    }
+
+    #[test]
+    fn quota_summary_counts_agents_and_stages_per_group_with_usage() {
+        let r = |s: &str| Runner::parse(s).unwrap();
+        let agents = vec![
+            r("agy/claude-opus-5-5:high"),
+            r("agy/gemini-4-neon:high"),
+            r("agy/claude-opus-5-5:high"),
+            r("agy/gemini-4-neon:high"),
+            r("agy/gemini-4-neon:high"),
+        ];
+        let stages = vec![r("agy/claude-opus-5-5:high"), r("agy/claude-opus-5-5:high")];
+        let statuses = vec![Status {
+            executor: "agy".into(),
+            limits: vec![
+                Limit { window: "Gemini Models, weekly".into(), used_percent: 32.5, ..Default::default() },
+                Limit { window: "Gemini Models, 5h".into(), used_percent: 0.0, ..Default::default() },
+                Limit { window: "Claude and GPT models, 5h".into(), used_percent: 0.0, ..Default::default() },
+            ],
+            ..Default::default()
+        }];
+        let line = quota_summary(&agents, &stages, &statuses).unwrap();
+        assert_eq!(line, "quota groups: agy/claude-gpt (2 agents, 2 stages; 0% used), agy/gemini (3 agents; 32% used)");
+        assert_eq!(quota_summary(&[], &[], &[]), None);
     }
 }

@@ -1055,3 +1055,40 @@ fn on_limit_wait_waits_for_reset_respects_max_wait_and_cancels_on_sigint() {
     assert!(err.contains("interrupt") && start.elapsed().as_secs() < 10, "{err}");
     assert!(!b.root.join("repo/.revrs/tasks/pr-1/03/manifest.json").exists());
 }
+
+#[test]
+fn quota_threshold_and_stderr_quota_group_summary() {
+    let b = Bench::new("threshold-summary");
+    b.profile(
+        "---\n\
+         model: agy/claude-opus-5-5:high\n\
+         agents:\n\
+           - {name: bugs, lenses: [bugs]}\n\
+           - {name: quality, lenses: [quality], model: agy/gemini-4-neon:high}\n\
+         ---\n",
+    );
+    let env_92 = b.on_path(&["agy"], &[("FAKE_AGY_CLAUDE_5H", "92"), ("FAKE_AGY_GEMINI_5H", "0")]);
+    let env_ref: Vec<(&str, &str)> = env_92.iter().map(|(k, v)| (*k, v.as_str())).collect();
+
+    // Default quota-threshold (90) catches 92% used before starting
+    let out = b.cmd(&["check", "--profile", "focused"], &env_ref);
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((out.status.code(), &said["ready"]), (Some(2), &Value::Bool(false)), "{said}");
+    assert!(said["executors"][0]["problem"].as_str().unwrap().contains("92% >= 90% threshold"), "{said}");
+
+    // Raising --quota-threshold to 95 allows the 92% window
+    let out = b.cmd(&["check", "--profile", "focused", "--quota-threshold", "95"], &env_ref);
+    let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((out.status.code(), &said["ready"]), (Some(0), &Value::Bool(true)), "{said}");
+
+    // With --on-limit auto at default threshold (90), 92% on Claude/GPT automatically reroutes to Gemini
+    // and prints the quota-group breakdown on stderr (never stdout)
+    b.round("01");
+    let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "auto"], &env_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(serde_json::from_str::<Value>(&stdout).is_ok(), "stdout carries only the JSON report: {stdout}");
+    assert!(!stdout.contains("quota groups:"), "summary must never go to stdout");
+    assert!(err.contains("quota groups: agy/gemini (2 agents, 2 stages; 30% used)"), "{err}");
+}
