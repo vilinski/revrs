@@ -74,6 +74,7 @@ pub struct RunResult {
     pub idle_timed_out: bool,
     pub rate_limited: bool,
     pub rate_limit: String,
+    pub rate_limit_reset_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The CLI's sandbox refused to start every command, so whatever was answered was answered without
     /// reading the code. Only codex sets it.
     pub sandbox_refused: bool,

@@ -176,6 +176,7 @@ fn classify(res: &mut RunResult, diag: &str, sink: Sink<'_>) -> Result<(), Strin
         res.rate_limited = true;
         // the diagnostic, when it is the one that matched, says what the pattern cannot: when the limit resets
         res.rate_limit = if plain_diag.contains(p) { diag.to_string() } else { p.to_string() };
+        res.rate_limit_reset_at = crate::check::parse_reset_at(&res.rate_limit);
         sink(EvKind::RateLimit, res.rate_limit.clone());
         return Ok(());
     }

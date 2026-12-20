@@ -147,7 +147,7 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
     let workdir = cli::resolve_workdir(cli.workdir.as_deref())?;
-    let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, &cancel);
+    let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, 100.0, &cancel);
     let checked = ask(&starts);
     let would_run = |only: &[String]| {
         let (moved, _) = authored.only(only).ok()?;
@@ -206,7 +206,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         // a round that cannot be claimed says so itself: the message below calls the round unused
         archive::free(&rc.task_dir.join(&round))?;
         let starts = runners(cli, set, profile, &roster, |name| cached(name).is_some())?;
-        let ask = |runners: &[Runner]| check::executors(runners, &rc.workdir, cli.preserve_api_key, &cancel);
+        let ask = |runners: &[Runner]| check::executors(runners, &rc.workdir, cli.preserve_api_key, 100.0, &cancel);
         let checked = ask(&starts);
         let would_run = |only: &[String]| {
             let (moved, _) = authored.only(only).ok()?;

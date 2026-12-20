@@ -5,6 +5,24 @@ use super::{EvKind, Opts, Request, RunResult, Runner, Sink, narration_contract};
 use crate::util::{Prefix, clamp, flatten, fmt_duration, json_prefix, tool_arg};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// Error substrings from agy that indicate a quota or rate limit rather than a generic crash.
+const LIMIT_PATTERNS: [&str; 8] = [
+    "usage limit",
+    "rate limit",
+    "limit reached",
+    "quota exceeded",
+    "insufficient_quota",
+    "429 too many requests",
+    "too many requests",
+    "exhausted your capacity",
+];
+
+fn is_rate_limit(s: &str) -> bool {
+    let lower = s.to_lowercase().replace(['’', '\u{2018}'], "'");
+    LIMIT_PATTERNS.iter().any(|p| lower.contains(p))
+}
 
 /// The per-run settings overlay. Denying write_file covers every file-writing tool and a subagent
 /// inherits the rule. Allowing read_file(*) mounts the whole host read-only into the terminal sandbox:
@@ -56,6 +74,7 @@ impl Runner for Agy {
         }
         let mut state = Stream { structured: req.schema.is_some(), shape: super::answer_key(req.schema), ..Default::default() };
         let mut lines = Lines::default();
+        let err_limit = Mutex::new(String::new());
         let spec = Spec {
             bin: "agy",
             argv: Self::args(&req),
@@ -68,7 +87,12 @@ impl Runner for Agy {
         };
         let out = {
             let mut handle = |line: &str| state.line(line, sink);
-            let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|_| {});
+            let out = proc::run(&self.opts, spec, &Live::default(), &mut |chunk| lines.feed(chunk, &mut handle), &|line| {
+                let t = line.trim();
+                if is_rate_limit(t) {
+                    *err_limit.lock().unwrap() = t.to_string();
+                }
+            });
             lines.finish(&mut handle);
             out?
         };
@@ -79,6 +103,16 @@ impl Runner for Agy {
         res.raw = out.raw;
         res.exit_code = out.exit_code;
         res.idle_timed_out = out.idle_timed_out;
+        if res.exit_code != 0 && !res.rate_limited && !res.idle_timed_out && res.structured.is_none() {
+            let err_line = err_limit.into_inner().unwrap();
+            if !err_line.is_empty() {
+                let msg = clamp(&flatten(&err_line));
+                res.rate_limited = true;
+                res.rate_limit = msg.clone();
+                res.rate_limit_reset_at = crate::check::parse_reset_at(&msg);
+                sink(EvKind::RateLimit, msg);
+            }
+        }
         Ok(res)
     }
 }
@@ -102,7 +136,15 @@ impl Stream {
         } else if let Some(r) = ev.get("result").filter(|v| v.is_object()) {
             let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
             if s("status") == "ERROR" && !s("error").is_empty() {
-                sink(EvKind::Info, clamp(&format!("agy error: {}", flatten(s("error")))));
+                let msg = clamp(&flatten(s("error")));
+                if is_rate_limit(&msg) {
+                    self.res.rate_limited = true;
+                    self.res.rate_limit = msg.clone();
+                    self.res.rate_limit_reset_at = crate::check::parse_reset_at(&msg);
+                    sink(EvKind::RateLimit, msg);
+                } else {
+                    sink(EvKind::Info, clamp(&format!("agy error: {msg}")));
+                }
             }
             // a run that ends without an answer reports structured_output as null; when narration
             // precedes the JSON, agy can fail its own finish step and omit structured_output even
@@ -236,6 +278,26 @@ mod tests {
         let mut st = Stream::default();
         st.line(r#"{"result":{"status":"ERROR","error":"boom","structured_output":null}}"#, &|_, _| {});
         assert!(st.res.structured.is_none());
+        assert!(!st.res.rate_limited);
+    }
+
+    #[test]
+    fn third_party_usage_limit_error_is_detected_with_reset_time() {
+        let events = Mutex::new(Vec::new());
+        let sink = |k: EvKind, t: String| events.lock().unwrap().push((k, t));
+        let mut st = Stream { structured: true, shape: "verdicts".into(), ..Default::default() };
+        let before = chrono::Utc::now();
+        st.line(
+            r#"{"event":"result","result":{"status":"ERROR","error":"5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h53m3s.","structured_output":null}}"#,
+            &sink,
+        );
+        assert!(st.res.rate_limited);
+        assert!(st.res.rate_limit.contains("5-hour third-party usage limit reached"), "{}", st.res.rate_limit);
+        let reset = st.res.rate_limit_reset_at.expect("reset time parsed from Resets in 4h53m3s");
+        let delta = (reset - before).num_seconds();
+        assert!((4 * 3600 + 53 * 60..=4 * 3600 + 53 * 60 + 10).contains(&delta), "delta={delta}");
+        let ev = events.lock().unwrap();
+        assert!(ev.iter().any(|(k, t)| *k == EvKind::RateLimit && t.contains("5-hour third-party usage limit reached")));
     }
 
     #[test]

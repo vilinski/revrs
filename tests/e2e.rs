@@ -35,6 +35,7 @@ impl Bench {
             .args(args)
             .env("REVRS_CLAUDE_BIN", fake.join("claude"))
             .env("REVRS_CODEX_BIN", fake.join("codex"))
+            .env("REVRS_AGY_BIN", fake.join("agy"))
             .env("FAKE_LOG", self.root.join("calls.jsonl"))
             .envs(env.iter().copied());
         cmd
@@ -48,7 +49,7 @@ impl Bench {
             let _ = std::os::unix::fs::symlink(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake").join(n), dir.join(n));
         }
         // an empty override is none, and an empty key is none: a real one must not change what is asked
-        let mut env: Vec<_> = ["REVRS_CLAUDE_BIN", "REVRS_CODEX_BIN", "CODEX_API_KEY"].map(|k| (k, String::new())).into();
+        let mut env: Vec<_> = ["REVRS_CLAUDE_BIN", "REVRS_CODEX_BIN", "REVRS_AGY_BIN", "CODEX_API_KEY"].map(|k| (k, String::new())).into();
         env.push(("PATH", format!("{}:/usr/bin:/bin", dir.display())));
         env.extend(extra.iter().map(|(k, v)| (*k, v.to_string())));
         env
@@ -887,4 +888,30 @@ fn a_reused_agent_is_not_checked() {
     let (code, err) = run("02", &["claude", "codex"], &["--only", "claude,codex", "--reuse-find", "01"], &[("FAKE_CLAUDE_WEEK", "100")]);
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("agent bugs reused from 01"), "{err}");
+}
+
+#[test]
+fn agy_check_respects_model_families_and_mid_run_limit_reports_rate_limited() {
+    let b = Bench::new("agy-groups");
+    let check = |profile: &str, extra: &[(&'static str, &str)]| {
+        b.profile(profile);
+        let env = b.on_path(&["agy", "codex"], extra);
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = b.cmd(&["check", "--profile", "focused"], &env);
+        (out.status.code(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null))
+    };
+    let claude_on_agy = "---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n";
+    let gemini_on_agy = "---\nmodel: agy/gemini-4-neon:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n";
+    // Claude/GPT group at 100%, Gemini at 0%: claude-opus profile is NOT ready, gemini profile IS ready
+    let (code, said) = check(claude_on_agy, &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_GEMINI_5H", "0")]);
+    assert_eq!((code, &said["ready"]), (Some(2), &Value::Bool(false)), "{said}");
+    assert!(said["executors"][0]["problem"].as_str().unwrap().contains("Claude and GPT models"), "{said}");
+    let (code, said) = check(gemini_on_agy, &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_GEMINI_5H", "0")]);
+    assert_eq!((code, &said["ready"]), (Some(0), &Value::Bool(true)), "{said}");
+
+    // Mid-run agy exit 3 third-party limit is classified as rate limited (not a generic crash)
+    b.profile("---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs], model: agy/gemini-4-neon:high}\n---\n");
+    let (_, rep, err) = b.review("01", &[], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "verify")]);
+    let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
+    assert!(warning.contains("rate limited: 5-hour third-party usage limit reached"), "{warning}");
 }

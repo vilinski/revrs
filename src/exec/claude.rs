@@ -130,6 +130,7 @@ fn event(line: &str, res: &mut RunResult, sink: Sink<'_>) {
             res.rate_limited = status == "rejected";
             res.rate_limit = if res.rate_limited { refusal(info) } else { status.to_string() };
             if res.rate_limited {
+                res.rate_limit_reset_at = info.get("resetsAt").and_then(Value::as_i64).and_then(|s| chrono::DateTime::from_timestamp(s, 0));
                 sink(EvKind::RateLimit, res.rate_limit.clone());
             }
         }

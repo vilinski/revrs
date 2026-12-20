@@ -8,12 +8,13 @@ use crate::exec::Opts;
 use crate::exec::proc::{self, Lines, Live, Spec};
 use crate::prompt::Runner;
 use crate::util::Cancel;
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Per question. claude answers the slowest one in about three seconds.
@@ -29,16 +30,89 @@ const CODEX_LIMITS: &str = concat!(
 );
 
 /// One usage window of an account.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Limit {
     pub window: String,
     pub used_percent: f64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub resets: String,
+    #[serde(skip)]
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+/// Model family buckets reported by `agy usage --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgyGroup {
+    Gemini,
+    ClaudeGpt,
+    Unknown,
+}
+
+/// Maps an `agy` model name to its quota group. Unknown or empty model names map to [`AgyGroup::Unknown`]
+/// so checks can apply a conservative fallback.
+pub fn agy_model_group(model: &str) -> AgyGroup {
+    let m = model.trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return AgyGroup::Unknown;
+    }
+    if m.contains("gemini") {
+        return AgyGroup::Gemini;
+    }
+    let is_o_series =
+        ["o1", "o3", "o4"].iter().any(|p| m.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_'])));
+    if is_o_series
+        || m.contains("claude")
+        || m.contains("gpt")
+        || m.contains("opus")
+        || m.contains("sonnet")
+        || m.contains("haiku")
+        || m.contains("fable")
+    {
+        return AgyGroup::ClaudeGpt;
+    }
+    AgyGroup::Unknown
+}
+
+/// Maps a group name from `agy usage --json` (such as `"Gemini Models"` or `"Claude and GPT models"`)
+/// to its [`AgyGroup`].
+pub fn agy_usage_group(name: &str) -> AgyGroup {
+    let n = name.trim().to_ascii_lowercase();
+    if n.contains("gemini") {
+        AgyGroup::Gemini
+    } else if n.contains("claude") || n.contains("gpt") || n.contains("third-party") || n.contains("third party") {
+        AgyGroup::ClaudeGpt
+    } else {
+        AgyGroup::Unknown
+    }
+}
+
+/// Whether `runner` draws from `agy`'s scarce third-party (Claude/GPT) quota pool.
+pub fn is_agy_third_party(runner: &Runner) -> bool {
+    runner.executor == "agy" && agy_model_group(&runner.model) == AgyGroup::ClaudeGpt
+}
+
+/// Stable quota-group label for a runner, used for preflight reporting and mid-run fallback tracking.
+pub fn quota_group(runner: &Runner) -> String {
+    match runner.executor.as_str() {
+        "agy" => match agy_model_group(&runner.model) {
+            AgyGroup::Gemini => "agy/gemini".into(),
+            AgyGroup::ClaudeGpt => "agy/claude-gpt".into(),
+            AgyGroup::Unknown => "agy".into(),
+        },
+        "claude" => {
+            let m = runner.model.trim().to_ascii_lowercase();
+            if m.contains("fable") { "claude/fable".into() } else { "claude".into() }
+        }
+        "opencode" => match runner.model.split_once('/') {
+            Some((provider, _)) if !provider.is_empty() => format!("opencode/{provider}"),
+            _ => "opencode".into(),
+        },
+        other => other.into(),
+    }
 }
 
 /// What one executor said about itself.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub executor: String,
     pub command: String,
@@ -49,10 +123,47 @@ pub struct Status {
     pub limits: Vec<Limit>,
     /// Why this executor cannot review now.
     pub problem: Option<String>,
+    #[serde(skip)]
+    codex_stopped: bool,
+    #[serde(skip)]
+    paid: bool,
+}
+
+impl Status {
+    /// Whether this executor cannot run `model` at `threshold`, using the limits already collected.
+    pub fn problem_for(&self, model: &str, threshold: f64) -> Option<String> {
+        if self.path.is_none() || self.logged_in == Some(false) {
+            return self.problem.clone();
+        }
+        match self.executor.as_str() {
+            "claude" => claude_blocked(&self.limits, &[model], threshold),
+            "agy" => agy_blocked(&self.limits, &[model], threshold),
+            "codex" => codex_blocked(&self.limits, self.codex_stopped, self.paid, threshold),
+            _ => self.problem.clone(),
+        }
+    }
+
+    /// True when `model` is blocked specifically by a usage/quota limit (not missing install or sign-in).
+    pub fn is_quota_problem(&self, model: &str, threshold: f64) -> bool {
+        self.path.is_some() && self.logged_in != Some(false) && self.problem_for(model, threshold).is_some()
+    }
+
+    /// Earliest known reset timestamp for a quota limit blocking `model` at `threshold`.
+    pub fn reset_at_for(&self, model: &str, threshold: f64) -> Option<DateTime<Utc>> {
+        if !self.is_quota_problem(model, threshold) {
+            return None;
+        }
+        match self.executor.as_str() {
+            "claude" => claude_hit(&self.limits, &[model], threshold).and_then(|l| l.resets_at),
+            "agy" => agy_hits(&self.limits, &[model], threshold).into_iter().filter_map(|l| l.resets_at).min(),
+            "codex" => codex_hit(&self.limits, self.codex_stopped, self.paid, threshold).and_then(|l| l.resets_at),
+            _ => None,
+        }
+    }
 }
 
 /// Asks every executor among `runners`, all at once.
-pub fn executors(runners: &[Runner], workdir: &Path, preserve_api_key: bool, cancel: &Cancel) -> Vec<Status> {
+pub fn executors(runners: &[Runner], workdir: &Path, preserve_api_key: bool, threshold: f64, cancel: &Cancel) -> Vec<Status> {
     let mut names: Vec<&str> = Vec::new();
     for r in runners {
         if !names.contains(&r.executor.as_str()) {
@@ -64,14 +175,14 @@ pub fn executors(runners: &[Runner], workdir: &Path, preserve_api_key: bool, can
             .into_iter()
             .map(|name| {
                 let models: Vec<&str> = runners.iter().filter(|r| r.executor == name).map(|r| r.model.as_str()).collect();
-                s.spawn(move || status(name, &models, workdir, preserve_api_key, cancel))
+                s.spawn(move || status(name, &models, workdir, preserve_api_key, threshold, cancel))
             })
             .collect();
         asked.into_iter().map(|h| h.join().expect("a check does not panic")).collect()
     })
 }
 
-fn status(name: &str, models: &[&str], workdir: &Path, preserve_api_key: bool, cancel: &Cancel) -> Status {
+fn status(name: &str, models: &[&str], workdir: &Path, preserve_api_key: bool, threshold: f64, cancel: &Cancel) -> Status {
     let command = proc::binary(name);
     let mut st = Status { executor: name.into(), command: command.clone(), ..Default::default() };
     let Some(file) = proc::locate(&command, workdir) else {
@@ -93,18 +204,25 @@ fn status(name: &str, models: &[&str], workdir: &Path, preserve_api_key: bool, c
                 let usage =
                     ["-p", "/usage", "--output-format", "json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence"];
                 st.limits = claude_limits(&cli.ask(&usage).out);
-                st.problem = claude_blocked(&st.limits, models);
+                st.problem = claude_blocked(&st.limits, models, threshold);
             }
         }
         // a key in this variable replaces the login and its limits, and `login status` does not mention it
-        "codex" if std::env::var_os("CODEX_API_KEY").is_some_and(|v| !v.is_empty()) => {}
+        "codex" if std::env::var_os("CODEX_API_KEY").is_some_and(|v| !v.is_empty()) => {
+            st.paid = true;
+        }
         "codex" => {
             st.logged_in = codex_login(&cli.ask(&["login", "status"]));
             if st.logged_in != Some(false) {
-                (st.limits, st.problem) = codex_limits(&cli.converse(&["app-server"], CODEX_LIMITS, is_codex_answer).out);
+                let (limits, stopped, paid, problem) =
+                    codex_limits(&cli.converse(&["app-server"], CODEX_LIMITS, is_codex_answer).out, threshold);
+                st.limits = limits;
+                st.codex_stopped = stopped;
+                st.paid = paid;
+                st.problem = problem;
             }
         }
-        "agy" => (st.limits, st.problem) = agy_limits(&cli.ask(&["usage", "--json"]).out),
+        "agy" => (st.limits, st.problem) = agy_limits(&cli.ask(&["usage", "--json"]).out, models, threshold),
         _ => {}
     }
     if st.logged_in == Some(false) {
@@ -173,16 +291,61 @@ impl Asked<'_> {
     }
 }
 
-fn reached(l: &Limit) -> String {
+fn reached(l: &Limit, threshold: f64) -> String {
     let resets = if l.resets.is_empty() { String::new() } else { format!(", resets {}", l.resets) };
-    format!("usage limit reached ({}){resets}", l.window)
+    if l.used_percent >= 100.0 || threshold >= 100.0 {
+        format!("usage limit reached ({}){resets}", l.window)
+    } else {
+        format!("usage at {:.0}% >= {:.0}% threshold ({}){resets}", l.used_percent, threshold, l.window)
+    }
 }
 
 /// The exhausted window that ends last, as every CLI lists the shorter window first; but one that says
 /// when it resets wins over one that does not.
-fn exhausted(limits: &[Limit], counts: impl Fn(&Limit) -> bool) -> Option<&Limit> {
-    let hit: Vec<&Limit> = limits.iter().filter(|l| l.used_percent >= 100.0 && counts(l)).collect();
+fn exhausted(limits: &[Limit], threshold: f64, counts: impl Fn(&Limit) -> bool) -> Option<&Limit> {
+    let hit: Vec<&Limit> = limits.iter().filter(|l| l.used_percent >= threshold && counts(l)).collect();
     hit.iter().rev().find(|l| !l.resets.is_empty()).or(hit.last()).copied()
+}
+
+/// Extracts a relative reset duration such as `"Resets in 4h53m3s."` or `"try again in 30s"`.
+pub fn parse_reset_in(msg: &str) -> Option<Duration> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\b(?:resets?|try again)\s+in\s+((?:\d+(?:\.\d+)?(?:h|m|s|ms))+)").unwrap());
+    let cap = re.captures(msg)?;
+    crate::util::parse_duration(&cap[1]).ok()
+}
+
+/// Best-effort extraction of a reset UTC timestamp from a CLI rate-limit message or `Limit.resets`.
+pub fn parse_reset_at(msg: &str) -> Option<DateTime<Utc>> {
+    if let Some(d) = parse_reset_in(msg) {
+        return chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd);
+    }
+    static LOCAL_RE: OnceLock<Regex> = OnceLock::new();
+    let local_re = LOCAL_RE.get_or_init(|| Regex::new(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+[+-]\d{2}:\d{2})").unwrap());
+    if let Some(cap) = local_re.captures(msg) {
+        if let Ok(dt) = DateTime::parse_from_str(&cap[1], "%Y-%m-%d %H:%M %:z") {
+            return Some(dt.to_utc());
+        }
+    }
+    static RFC_RE: OnceLock<Regex> = OnceLock::new();
+    let rfc_re = RFC_RE.get_or_init(|| Regex::new(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))").unwrap());
+    if let Some(cap) = rfc_re.captures(msg) {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&cap[1]) {
+            return Some(dt.to_utc());
+        }
+    }
+    static CODEX_RE: OnceLock<Regex> = OnceLock::new();
+    let codex_re = CODEX_RE
+        .get_or_init(|| Regex::new(r"(?i)\b([A-Z][a-z]{2})\s+(\d{1,2})(?:st|nd|rd|th)?,\s*(\d{4})\s+(\d{1,2}:\d{2}\s*[AP]M)\b").unwrap());
+    if let Some(cap) = codex_re.captures(msg) {
+        let normalized = format!("{} {}, {} {}", &cap[1], &cap[2], &cap[3], cap[4].to_uppercase());
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&normalized, "%b %d, %Y %I:%M %p") {
+            if let Some(dt) = Local.from_local_datetime(&naive).earliest() {
+                return Some(dt.to_utc());
+            }
+        }
+    }
+    None
 }
 
 /// Only for a plain Anthropic login: another provider brings its own credentials.
@@ -200,24 +363,27 @@ fn claude_limits(out: &str) -> Vec<Limit> {
     let re = Regex::new(r"(?m)^Current ([^:\n]+): (\d+(?:\.\d+)?)% used(?:.*?\bresets (.+))?$").unwrap();
     let v: Value = serde_json::from_str(out).unwrap_or_default();
     re.captures_iter(v["result"].as_str().unwrap_or_default())
-        .map(|c| Limit {
-            window: c[1].to_string(),
-            used_percent: c[2].parse().unwrap_or(0.0),
-            resets: c.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
+        .map(|c| {
+            let resets = c.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+            let resets_at = parse_reset_at(&resets);
+            Limit { window: c[1].to_string(), used_percent: c[2].parse().unwrap_or(0.0), resets, resets_at }
         })
         .collect()
 }
 
 /// A window for one model, such as `week (Fable)`, stops only a review that names that model.
-fn claude_blocked(limits: &[Limit], models: &[&str]) -> Option<String> {
-    exhausted(limits, |l| match l.window.split_once('(') {
+fn claude_hit<'a>(limits: &'a [Limit], models: &[&str], threshold: f64) -> Option<&'a Limit> {
+    exhausted(limits, threshold, |l| match l.window.split_once('(') {
         Some((_, scope)) if !scope.starts_with("all models") => {
             let model = scope.trim_end_matches(')').split(' ').next().unwrap_or_default().to_lowercase();
             models.iter().any(|m| m.to_lowercase().contains(&model))
         }
         _ => true,
     })
-    .map(reached)
+}
+
+fn claude_blocked(limits: &[Limit], models: &[&str], threshold: f64) -> Option<String> {
+    claude_hit(limits, models, threshold).map(|l| reached(l, threshold))
 }
 
 fn codex_login(a: &Answer) -> Option<bool> {
@@ -232,60 +398,129 @@ fn is_codex_answer(line: &str) -> bool {
     serde_json::from_str::<Value>(line).is_ok_and(|v| v["id"] == 2)
 }
 
-fn codex_limits(out: &str) -> (Vec<Limit>, Option<String>) {
+fn codex_hit(limits: &[Limit], stopped: bool, paid: bool, threshold: f64) -> Option<&Limit> {
+    if paid {
+        return None;
+    }
+    if stopped {
+        return exhausted(limits, 100.0, |_| true).or_else(|| exhausted(limits, threshold, |_| true));
+    }
+    if threshold < 100.0 {
+        return exhausted(limits, threshold, |_| true);
+    }
+    None
+}
+
+fn codex_blocked(limits: &[Limit], stopped: bool, paid: bool, threshold: f64) -> Option<String> {
+    if paid {
+        return None;
+    }
+    if stopped {
+        return Some(codex_hit(limits, true, false, threshold).map_or("usage limit reached".into(), |l| reached(l, threshold)));
+    }
+    codex_hit(limits, false, false, threshold).map(|l| reached(l, threshold))
+}
+
+fn codex_limits(out: &str, threshold: f64) -> (Vec<Limit>, bool, bool, Option<String>) {
     let Some(answer) = out.lines().find(|l| is_codex_answer(l)).and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
-        return (vec![], None);
+        return (vec![], false, false, None);
     };
     let (result, rates) = (&answer["result"], &answer["result"]["rateLimits"]);
     let limits: Vec<Limit> = ["primary", "secondary"]
         .iter()
         .filter_map(|w| {
             let w = &rates[*w];
+            let resets_at = w["resetsAt"].as_i64().and_then(|t| DateTime::from_timestamp(t, 0));
             Some(Limit {
                 window: w["windowDurationMins"].as_i64().map(window).unwrap_or_default(),
                 used_percent: w["usedPercent"].as_f64()?,
-                resets: w["resetsAt"].as_i64().and_then(|t| chrono::DateTime::from_timestamp(t, 0)).map(local).unwrap_or_default(),
+                resets: resets_at.map(local).unwrap_or_default(),
+                resets_at,
             })
         })
         .collect();
     let stopped = result["ordinaryUsageAllowed"] == false || rates["rateLimitReachedType"].is_string();
     let paid = rates["credits"]["hasCredits"] == true || rates["credits"]["unlimited"] == true;
-    let problem = (stopped && !paid).then(|| exhausted(&limits, |_| true).map_or("usage limit reached".into(), reached));
-    (limits, problem)
+    let problem = codex_blocked(&limits, stopped, paid, threshold);
+    (limits, stopped, paid, problem)
 }
 
-/// One group per model family. The review stops only when none of them has anything left, since which
-/// group a model counts against is not in the answer.
-fn agy_limits(out: &str) -> (Vec<Limit>, Option<String>) {
+/// One group per model family (e.g. `"Gemini Models"`, `"Claude and GPT models"`). Maps each model
+/// to its family's quota group and blocks when any relevant group hits `threshold`, falling back
+/// conservatively to checking all groups when a model or usage group is unknown.
+fn agy_limits(out: &str, models: &[&str], threshold: f64) -> (Vec<Limit>, Option<String>) {
     let v: Value = serde_json::from_str(out).unwrap_or_default();
-    let groups: Vec<Vec<Limit>> = v
+    let limits: Vec<Limit> = v
         .pointer("/command/data/groups")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|g| {
-            g["buckets"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|b| {
-                    Some(Limit {
-                        window: format!("{}, {}", g["name"].as_str().unwrap_or("all models"), b["window"].as_str().unwrap_or("window")),
-                        used_percent: ((1.0 - b["remaining_fraction"].as_f64()?) * 1000.0).round() / 10.0,
-                        resets: b["reset_time"]
-                            .as_str()
-                            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                            .map(|t| local(t.to_utc()))
-                            .unwrap_or_default(),
-                    })
+        .flat_map(|g| {
+            let group_name = g["name"].as_str().unwrap_or("all models");
+            g["buckets"].as_array().into_iter().flatten().filter_map(move |b| {
+                let resets_at = b["reset_time"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.to_utc());
+                Some(Limit {
+                    window: format!("{group_name}, {}", b["window"].as_str().unwrap_or("window")),
+                    used_percent: ((1.0 - b["remaining_fraction"].as_f64()?) * 1000.0).round() / 10.0,
+                    resets: resets_at.map(local).unwrap_or_default(),
+                    resets_at,
                 })
-                .collect()
+            })
         })
         .collect();
-    // the first group to reset ends the stop, and the times are local text: each group says its own
-    let empty: Option<Vec<&Limit>> = groups.iter().map(|g| exhausted(g, |_| true)).collect();
-    let problem = empty.filter(|e| !e.is_empty()).map(|e| e.into_iter().map(reached).collect::<Vec<_>>().join("; "));
-    (groups.into_iter().flatten().collect(), problem)
+    let problem = agy_blocked(&limits, models, threshold);
+    (limits, problem)
+}
+
+fn agy_hits<'a>(limits: &'a [Limit], models: &[&str], threshold: f64) -> Vec<&'a Limit> {
+    let mut grouped: Vec<(&str, Vec<&Limit>)> = Vec::new();
+    for l in limits {
+        let group_name = l.window.split_once(", ").map(|(g, _)| g).unwrap_or(l.window.as_str());
+        if let Some((_, list)) = grouped.iter_mut().find(|(name, _)| *name == group_name) {
+            list.push(l);
+        } else {
+            grouped.push((group_name, vec![l]));
+        }
+    }
+    if grouped.is_empty() {
+        return vec![];
+    }
+    let mut relevant = vec![false; grouped.len()];
+    if models.is_empty() {
+        relevant.fill(true);
+    } else {
+        for m in models {
+            let want = agy_model_group(m);
+            let mut matched_any = false;
+            if want != AgyGroup::Unknown {
+                for (idx, (name, _)) in grouped.iter().enumerate() {
+                    if agy_usage_group(name) == want {
+                        relevant[idx] = true;
+                        matched_any = true;
+                    }
+                }
+            }
+            if !matched_any {
+                relevant.fill(true);
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    for ((_, list), check) in grouped.into_iter().zip(relevant) {
+        if !check {
+            continue;
+        }
+        let hit: Vec<&Limit> = list.into_iter().filter(|l| l.used_percent >= threshold).collect();
+        if let Some(chosen) = hit.iter().rev().find(|l| !l.resets.is_empty()).or(hit.last()).copied() {
+            hits.push(chosen);
+        }
+    }
+    hits
+}
+
+fn agy_blocked(limits: &[Limit], models: &[&str], threshold: f64) -> Option<String> {
+    let hits = agy_hits(limits, models, threshold);
+    (!hits.is_empty()).then(|| hits.into_iter().map(|l| reached(l, threshold)).collect::<Vec<_>>().join("; "))
 }
 
 fn window(minutes: i64) -> String {
@@ -319,10 +554,13 @@ mod tests {
              Current week (Fable): 43% used\n\n  64%  Run fewer sessions at once",
         );
         assert_eq!(limits.len(), 3, "{limits:?}");
-        assert_eq!(limits[0], Limit { window: "session".into(), used_percent: 49.0, resets: "Dec 18 at 12:50am (Europe/Berlin)".into() });
+        assert_eq!(
+            limits[0],
+            Limit { window: "session".into(), used_percent: 49.0, resets: "Dec 18 at 12:50am (Europe/Berlin)".into(), resets_at: None }
+        );
         assert_eq!(limits[2].resets, "");
         assert_eq!(
-            claude_blocked(&limits, &["sonnet"]).unwrap(),
+            claude_blocked(&limits, &["sonnet"], 100.0).unwrap(),
             "usage limit reached (week (all models)), resets Dec 22 at 4pm (Europe/Berlin)"
         );
         // an account paid by key, and an answer in another form, say nothing
@@ -333,12 +571,12 @@ mod tests {
     #[test]
     fn a_window_of_one_model_stops_only_that_model() {
         let limits = usage("Current session: 10% used\nCurrent week (all models): 70% used\nCurrent week (Fable): 100% used");
-        assert_eq!(claude_blocked(&limits, &["sonnet", ""]), None);
-        assert!(claude_blocked(&limits, &["sonnet", "claude-fable-5-2"]).unwrap().contains("Fable"));
-        assert!(claude_blocked(&usage("Current week (Sonnet only): 100% used"), &["sonnet"]).is_some());
+        assert_eq!(claude_blocked(&limits, &["sonnet", ""], 100.0), None);
+        assert!(claude_blocked(&limits, &["sonnet", "claude-fable-5-2"], 100.0).unwrap().contains("Fable"));
+        assert!(claude_blocked(&usage("Current week (Sonnet only): 100% used"), &["sonnet"], 100.0).is_some());
         // a window that says when it resets is the one quoted
         let limits = usage("Current session: 100% used · resets Dec 18 at 12:50am\nCurrent week (Fable): 100% used");
-        assert_eq!(claude_blocked(&limits, &["fable"]).unwrap(), "usage limit reached (session), resets Dec 18 at 12:50am");
+        assert_eq!(claude_blocked(&limits, &["fable"], 100.0).unwrap(), "usage limit reached (session), resets Dec 18 at 12:50am");
     }
 
     #[test]
@@ -356,9 +594,9 @@ mod tests {
 
     #[test]
     fn codex_stops_at_its_limit_unless_credits_pay() {
-        let answer = |allowed: bool, credits: bool| {
+        let answer = |allowed: bool, credits: bool, primary_pct: f64| {
             let rates = json!({
-                "primary": {"usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1797500000},
+                "primary": {"usedPercent": primary_pct, "windowDurationMins": 300, "resetsAt": 1797500000},
                 "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1797656437},
                 "credits": {"hasCredits": credits, "unlimited": false},
                 "rateLimitReachedType": if allowed { Value::Null } else { json!("rate_limit_reached") },
@@ -369,29 +607,109 @@ mod tests {
                 json!({"id": 2, "result": {"ordinaryUsageAllowed": allowed, "rateLimits": rates}})
             )
         };
-        let (limits, problem) = codex_limits(&answer(false, false));
+        let (limits, _, _, problem) = codex_limits(&answer(false, false, 12.0), 100.0);
         assert_eq!((limits[0].window.as_str(), limits[1].window.as_str()), ("5 hours", "week"));
         assert!(problem.unwrap().starts_with("usage limit reached (week), resets 2026-12-"));
-        assert_eq!(codex_limits(&answer(false, true)).1, None);
-        assert_eq!(codex_limits(&answer(true, false)).1, None);
-        assert_eq!(codex_limits(r#"{"error":{"code":-32600},"id":2}"#), (vec![], None));
-        assert_eq!(codex_limits(""), (vec![], None));
+        assert_eq!(codex_limits(&answer(false, true, 12.0), 100.0).3, None);
+        assert_eq!(codex_limits(&answer(true, false, 12.0), 100.0).3, None);
+        // threshold < 100 catches codex before ordinaryUsageAllowed flips, unless credits pay
+        let near = json!({
+            "id": 2,
+            "result": {
+                "ordinaryUsageAllowed": true,
+                "rateLimits": {
+                    "primary": {"usedPercent": 94.0, "windowDurationMins": 300, "resetsAt": 1797500000},
+                    "secondary": {"usedPercent": 31.0, "windowDurationMins": 10080, "resetsAt": 1797656437},
+                    "credits": {"hasCredits": false, "unlimited": false},
+                    "rateLimitReachedType": null
+                }
+            }
+        })
+        .to_string();
+        assert!(codex_limits(&near, 90.0).3.unwrap().contains("94% >= 90% threshold (5 hours)"));
+        assert_eq!(codex_limits(&near, 95.0).3, None);
+        assert_eq!(codex_limits(r#"{"error":{"code":-32600},"id":2}"#, 100.0).0, vec![]);
+        assert_eq!(codex_limits("", 100.0).3, None);
     }
 
     #[test]
-    fn agy_stops_when_no_group_has_anything_left() {
-        let answer = |left: &[f64]| {
-            let groups: Vec<Value> = left
-                .iter()
-                .map(|f| json!({"name": "G", "buckets": [{"window": "weekly", "remaining_fraction": f, "reset_time": "2026-12-20T10:00:00Z"}]}))
-                .collect();
-            json!({"command": {"data": {"groups": groups}}}).to_string()
+    fn agy_checks_quota_per_model_family_with_conservative_fallback() {
+        let make = |gemini_rem: f64, claude_rem: f64| {
+            json!({
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"window": "weekly", "remaining_fraction": 0.675, "reset_time": "2026-12-26T12:30:00Z"},
+                                    {"window": "5h", "remaining_fraction": gemini_rem, "reset_time": "2026-12-20T16:26:00Z"}
+                                ]
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {"window": "weekly", "remaining_fraction": 0.5, "reset_time": "2026-12-26T12:30:00Z"},
+                                    {"window": "5h", "remaining_fraction": claude_rem, "reset_time": "2026-12-20T16:27:00Z"}
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string()
         };
-        let (limits, problem) = agy_limits(&answer(&[0.0, 0.96]));
-        assert_eq!((limits[0].used_percent, limits[1].used_percent, problem), (100.0, 4.0, None));
-        assert!(agy_limits(&answer(&[0.0])).1.unwrap().starts_with("usage limit reached (G, weekly), resets 2026-12-20"));
-        assert_eq!(agy_limits(&answer(&[0.0, 0.0])).1.unwrap().matches("usage limit reached (G, weekly), resets").count(), 2);
-        assert_eq!(agy_limits(&answer(&[])), (vec![], None));
-        assert_eq!(agy_limits("Error: unknown command"), (vec![], None));
+        // Claude/GPT exhausted, Gemini free
+        let raw = make(1.0, 0.0);
+        let (limits, prob_gemini) = agy_limits(&raw, &["gemini-4-neon"], 100.0);
+        assert_eq!(limits.len(), 4);
+        assert_eq!(prob_gemini, None, "gemini models are not blocked by Claude/GPT exhaustion");
+
+        let (_, prob_claude) = agy_limits(&raw, &["claude-opus-5-5"], 100.0);
+        assert!(prob_claude.as_deref().unwrap().contains("Claude and GPT models, 5h"), "{prob_claude:?}");
+
+        let (_, prob_gpt) = agy_limits(&raw, &["gpt-6.2-sol"], 100.0);
+        assert!(prob_gpt.as_deref().unwrap().contains("Claude and GPT models, 5h"), "{prob_gpt:?}");
+
+        // Mixed profile naming both families is blocked when either relevant family is exhausted
+        let (_, prob_both) = agy_limits(&raw, &["gemini-4-neon", "claude-opus-5-5"], 100.0);
+        assert!(prob_both.as_deref().unwrap().contains("Claude and GPT models, 5h"), "{prob_both:?}");
+
+        // Unknown or empty model name falls back conservatively to checking all groups
+        assert!(agy_limits(&raw, &[""], 100.0).1.is_some());
+        assert!(agy_limits(&raw, &["mystery-model"], 100.0).1.is_some());
+
+        // Reverse: Gemini exhausted, Claude/GPT free
+        let raw_rev = make(0.0, 1.0);
+        assert_eq!(agy_limits(&raw_rev, &["claude-opus-5-5"], 100.0).1, None);
+        assert!(agy_limits(&raw_rev, &["gemini-4-neon"], 100.0).1.unwrap().contains("Gemini Models, 5h"));
+
+        // Status::problem_for evaluates individual models without re-querying
+        let st = Status { executor: "agy".into(), path: Some("/usr/bin/agy".into()), limits, problem: prob_both, ..Default::default() };
+        assert_eq!(st.problem_for("gemini-4-neon", 100.0), None);
+        assert!(st.is_quota_problem("claude-opus-5-5", 100.0));
+        assert!(st.reset_at_for("claude-opus-5-5", 100.0).is_some());
+
+        // Unknown usage group name falls back conservatively
+        let unknown_groups = json!({
+            "command": {"data": {"groups": [
+                {"name": "G", "buckets": [{"window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-20T10:00:00Z"}]}
+            ]}}
+        })
+        .to_string();
+        assert!(agy_limits(&unknown_groups, &["gemini-4-neon"], 100.0).1.unwrap().contains("G, weekly"));
+        assert_eq!(agy_limits("Error: unknown command", &["gemini-4-neon"], 100.0), (vec![], None));
+    }
+
+    #[test]
+    fn parse_reset_handles_relative_and_absolute_formats() {
+        assert_eq!(
+            parse_reset_in("5-hour third-party usage limit reached. Resets in 4h53m3s."),
+            Some(Duration::from_secs(4 * 3600 + 53 * 60 + 3))
+        );
+        assert_eq!(parse_reset_in("try again in 30s"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_reset_in("no duration here"), None);
+        assert!(parse_reset_at("five_hour limit reached, resets 2026-12-20 17:26 +01:00").is_some());
+        assert!(parse_reset_at("try again at Dec 10th, 2026 8:48 AM.").is_some());
     }
 }

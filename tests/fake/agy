@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""A stand-in for `agy`: answers `usage --json` and stream-json review prompts."""
+import datetime, json, os, sys
+
+args = sys.argv[1:]
+
+if args == ["usage", "--json"]:
+    if os.environ.get("FAKE_LOG"):
+        with open(os.environ["FAKE_LOG"] + ".checks", "a") as f:
+            f.write(json.dumps({"bin": "agy", "args": args, "cwd": os.getcwd()}) + "\n")
+    state_file = os.environ.get("FAKE_AGY_USAGE_STATE")
+    cleared = False
+    if state_file:
+        if os.path.exists(state_file):
+            cleared = True
+        else:
+            with open(state_file, "w") as f:
+                f.write("checked\n")
+    def rem(env_key, default_used):
+        used = 0.0 if cleared else float(os.environ.get(env_key, default_used))
+        return max(0.0, min(1.0, 1.0 - used / 100.0))
+    offset = os.environ.get("FAKE_AGY_RESET_OFFSET_SECS")
+    if offset:
+        ts = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=float(offset))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        ts = "2026-12-20T16:26:00Z"
+    payload = {
+        "command": {
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": rem("FAKE_AGY_GEMINI_WEEK", "30"), "reset_time": "2026-12-26T12:30:00Z"},
+                            {"window": "5h", "remaining_fraction": rem("FAKE_AGY_GEMINI_5H", "0"), "reset_time": ts},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": rem("FAKE_AGY_CLAUDE_WEEK", "0"), "reset_time": "2026-12-26T12:30:00Z"},
+                            {"window": "5h", "remaining_fraction": rem("FAKE_AGY_CLAUDE_5H", "0"), "reset_time": ts},
+                        ],
+                    },
+                ]
+            }
+        }
+    }
+    print(json.dumps(payload))
+    sys.exit(0)
+
+model = args[args.index("--model") + 1] if "--model" in args else ""
+schema = args[args.index("--json-schema") + 1] if "--json-schema" in args else ""
+raw_in = sys.stdin.read().strip()
+prompt = ""
+if raw_in:
+    try:
+        prompt = json.loads(raw_in).get("message", {}).get("content", "")
+    except ValueError:
+        prompt = raw_in
+
+log = os.environ.get("FAKE_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(json.dumps({"bin": "agy", "model": model, "args": args, "prompt_chars": len(prompt)}) + "\n")
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+def rows():
+    out = []
+    for line in prompt.splitlines():
+        if line.startswith('{"id":'):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
+
+limit_match = os.environ.get("FAKE_AGY_LIMIT_MODEL", "")
+limit_stage = os.environ.get("FAKE_AGY_LIMIT_STAGE", "")
+stage_kind = "dedupe" if '"groups"' in schema else ("verify" if '"verdicts"' in schema else "find")
+should_limit = False
+if limit_match and (limit_match == "all" or limit_match.lower() in model.lower()):
+    if not limit_stage or limit_stage == stage_kind:
+        once_file = os.environ.get("FAKE_AGY_LIMIT_ONCE_FILE")
+        if once_file:
+            if not os.path.exists(once_file):
+                with open(once_file, "w") as f:
+                    f.write("limited\n")
+                should_limit = True
+        else:
+            should_limit = True
+
+if should_limit:
+    reset_in = os.environ.get("FAKE_AGY_RESET_IN", "4h53m3s")
+    emit({
+        "event": "result",
+        "result": {
+            "status": "ERROR",
+            "error": f"5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in {reset_in}.",
+            "structured_output": None,
+        },
+    })
+    sys.exit(3)
+
+emit({"event": "init", "init": {"model": model or "gemini-4-neon"}})
+emit({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "checking the scope"}})
+
+if '"groups"' in schema:
+    groups, seen = [], {}
+    for r in rows():
+        key = (r.get("file"), r.get("line", 0) // 3)
+        bucket = {"question": "open_question", "pre_existing": "pre_existing"}.get(r.get("kind", ""), "finding")
+        if bucket == "finding" and key in seen:
+            seen[key]["ids"].append(r["id"])
+        else:
+            g = {"ids": [r["id"]], "bucket": bucket}
+            groups.append(g)
+            if bucket == "finding":
+                seen[key] = g
+    answer = {"groups": groups}
+elif '"verdicts"' in schema:
+    answer = {"verdicts": [
+        {"id": r["id"], "verdict": "rejected", "reason": "unanchored"} if r.get("anchor") == "unanchored"
+        else {"id": r["id"], "verdict": "confirmed", "reason": "verified by agy"} for r in rows()]}
+else:
+    answer = {"findings": [{
+        "file": "src/lock.go", "line": 3, "end_line": 0, "evidence": "mu.Lock()", "severity": "major", "confidence": 75,
+        "title": "lock is not released on error", "body": "early return leaves mu locked", "fix": "defer mu.Unlock()",
+        "lenses": ["bugs"]}]}
+
+emit({
+    "event": "result",
+    "result": {
+        "status": "SUCCESS",
+        "structured_output": answer,
+        "usage": {"input_tokens": 500, "output_tokens": 100, "cache_read_tokens": 200},
+    },
+})
