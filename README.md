@@ -95,9 +95,14 @@ fixes + tests`"]
    confirmed, refined, rejected, immaterial or pre-existing.
 
 A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
-An agent refused by a rate or usage limit is not retried: it is marked degraded at once, with the reason the CLI gave.
-Rerun with `--only` naming the executors still available: each agent and stage on another executor moves to
-one of the profile's runners on a kept executor, keeping its lenses, and the report marks it `moved_from`.
+Rate and usage limits are handled automatically by default (`--on-limit auto`, `--quota-threshold 90`,
+`--max-wait 6h`): before a round starts and mid-run across `find`, `dedupe` and `verify`, only the
+limited agents or stages move onto the next healthy runner (from `--fallback`, the profile or agent
+`models:` priority list, or another healthy kept runner, avoiding `agy`'s scarce third-party bucket
+and always respecting `--only`). Completed stages are never discarded. If no healthy fallback is
+available, revrs waits until the provider's reported reset time (bounded by `--max-wait`, cancelable
+with Ctrl-C) and continues. Pass `--on-limit fail` to stop or degrade immediately and handle limits
+manually with `--only` or `--reuse-find`. Every moved agent keeps its lenses and carries `moved_from`.
 Nothing an agent reported is dropped after find: what dedupe does not group is kept as it is, and
 what a verifier does not judge is reported `unverified`. Fixing is the caller's part: revrs reads and
 reports, and never changes the tree. Its agents are held to reading as far as each CLI allows: codex
@@ -226,7 +231,11 @@ finding `new` or `recurring`.
 |---|---|---|
 | `--profile` | `comprehensive` | the roster to run; `revrs config` lists them |
 | `--lenses` | | one agent carrying the named lenses, instead of the profile's roster |
-| `--only` | | executors the run may start, e.g. `claude` or `claude,agy`; the rest move onto them, or the run fails with `2` when the profile has nothing on them |
+| `--only` | | executors the run may start, e.g. `claude` or `claude,agy`; the rest move onto them (avoiding scarce third-party `agy` models when another kept runner exists), or the run fails with `2` when nothing matches |
+| `--on-limit` | `auto` | what to do on preflight or mid-run quota limits: `auto` (fallback first, then wait for reset), `fallback`, `wait`, or `fail` |
+| `--quota-threshold` | `90` | preflight quota threshold in percent (`1`–`100`); block or fall back once a window reaches this used share (`100` blocks only when full) |
+| `--max-wait` | `6h` | cap on total time spent waiting for quota resets under `--on-limit auto\|wait` (`0` disables waiting; protects against multi-day weekly resets) |
+| `--fallback` | | comma-separated fallback runners (`<executor>[/<model>][:<effort>]`), tried in order before the profile's own runners |
 | `--format` | `json` | `json` full report; `compact` one line carrying what a fixer acts on; `markdown` for a person |
 | `--fail-on` | `minor` | lowest severity that makes the exit code `1` |
 | `--min-confidence` | `0` | drop findings below this confidence |
@@ -269,16 +278,22 @@ Everything that shapes a review is a markdown file, resolved per file across `./
 - **remove** — a file with a built-in's name whose front matter says `disabled: true`.
 
 A profile names who runs what. One `model:` string selects binary, model and effort together —
-`<binary>[/<model>][:<effort>]` — for the whole profile, per agent, or per stage:
+`<binary>[/<model>][:<effort>]` — for the whole profile, per agent, or per stage. Use `models:`
+instead of `model:` on a profile or agent to define a priority-ordered list: the first entry is the
+primary runner, and the remaining entries are fallbacks tried in order when `--only` or a quota limit
+moves work:
 
 ```yaml
 ---
 description: house review
 extends: comprehensive            # use that profile's text; omit to write your own body
-model: claude/opus:high
+models:
+  - claude/opus:high              # primary
+  - agy/gemini-4-neon:high        # first fallback
+  - codex/gpt-6.2-sol:high        # second fallback
 agents:
   - {name: bugs+intent, lenses: [bugs, intent]}
-  - {name: peer,      lenses: [adversarial, security], model: codex:high}
+  - {name: peer,      lenses: [adversarial, security], models: [codex:high, agy/gemini-4-neon:high]}
   - {name: qwen,      lenses: [bugs], model: opencode/ollama/qwen3:8b}
 stages:
   verify: claude/sonnet:low
@@ -286,7 +301,7 @@ stages:
 ```
 
 The binaries are `claude`, `codex`, `agy` and `opencode`; whatever a profile names must be installed
-and signed in. [A check](#the-check-before-a-review) tells you before the review starts.
+and signed in. [Quota checks](#quota-checks-fallbacks-and-waiting) tell you before the review starts.
 `opencode` fronts any provider it is configured for, which is how a model without a
 CLI of its own — Qwen, DeepSeek, a local Ollama model — joins a roster. The model names in the
 built-in profiles are defaults to edit, not requirements.
@@ -294,25 +309,43 @@ built-in profiles are defaults to edit, not requirements.
 `REVRS_CLAUDE_BIN`, `REVRS_CODEX_BIN`, `REVRS_AGY_BIN`, `REVRS_OPENCODE_BIN` replace the binary
 started for an executor.
 
-### The check before a review
+### Quota checks, fallbacks and waiting
 
 Before a review starts, revrs asks each CLI that the review would use whether it can work.
 It calls no model for this, so the check costs nothing and takes a few seconds.
-`revrs check` does the same without a review and takes the same `--profile`, `--only` and `--lenses`.
+`revrs check` does the same without a review and takes the same `--profile`, `--only`, `--lenses`
+and `--quota-threshold`.
 
 | CLI | installed | signed in | usage limit |
 |---|---|---|---|
-| `claude` | yes | yes | yes |
-| `codex` | yes | yes | yes |
-| `agy` | yes | no | yes |
+| `claude` | yes | yes | yes (per-model windows scoped, e.g. Fable) |
+| `codex` | yes | yes | yes (bypassed when credits or `CODEX_API_KEY` pay) |
+| `agy` | yes | no | yes (per model family: `gemini-*` vs `claude-*`/`gpt-*`) |
 | `opencode` | yes | no | no |
 
-If a CLI cannot work, the review does not start and the exit code is `2`.
-The message names the cause, the reset time of a limit, and the `--only` that works now.
-The round stays unused, so you can run the same round again.
+Any usage window at or above `--quota-threshold` (default `90%`) counts as limited before launch.
+Before `find` starts, revrs prints a one-line `quota groups:` summary on stderr (never stdout)
+showing how many agents and stages will draw from each quota group and their current peak usage.
+
+- **Missing binary or signed-out CLI**: always stops before claiming the round (exit `2`), naming
+  the cause and any working `--only`.
+- **Quota or rate limit (preflight or mid-run)**:
+  - `on-limit = auto` *(default)*: moves only the limited agents or stages onto the next healthy
+    fallback runner (from `--fallback`, agent/profile `models:`, or another healthy kept runner,
+    strictly respecting `--only`). If no healthy fallback remains, waits until the provider's exact
+    reset time — provided it fits within `--max-wait` (default `6h`, which covers 5-hour windows
+    without hanging on multi-day weekly resets) — releasing parallel slots while sleeping and
+    canceling cleanly on Ctrl-C.
+  - `on-limit = fallback`: falls back across healthy quota groups, but fails/degrades instead of
+    waiting when all groups are exhausted.
+  - `on-limit = wait`: waits for the current runner's reset time (up to `--max-wait`) without
+    switching models.
+  - `on-limit = fail`: stops before claiming the round (exit `2`) with the reset time and working
+    `--only`, or degrades the limited agent/verifier mid-run so the caller can decide manually.
+
 An answer that revrs does not understand does not stop the review.
-revrs cannot see whether you pay for extra usage of `claude`, so a used-up limit stops the review.
-Pass `--no-check` to start it anyway.
+revrs cannot see whether you pay for extra usage of `claude`, so a used-up limit triggers `on-limit`
+unless you pass `--no-check` to start anyway.
 When `REVRS_CLAUDE_BIN` or another such variable is set, revrs only checks that the file exists and can run.
 This applies to each value other than the plain name of the CLI, also to the full path of the real CLI.
 With `CODEX_API_KEY`, revrs does not check the login and the limit of codex.

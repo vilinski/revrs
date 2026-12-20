@@ -23,8 +23,9 @@ command on the branch or pull request of someone else:
   what you review.
 - Do not run the tests, the build or any script of the change until the user agrees, in any section of this skill.
 - Do not let `agy` run: revrs cannot keep it from loading the settings of the checkout. `revrs config` shows the
-  executors of a profile and its stages. If `agy` is one of them, pass `--only` with the others, also when you rerun
-  after a limit. If only `agy` is left, stop and tell the user.
+  executors of a profile, its `models:` fallbacks and its stages. If `agy` is one of them (or in user `fallback`),
+  pass `--only` with the other executors — `--only` also prevents automatic quota fallbacks from choosing `agy`.
+  If only `agy` is left, stop and tell the user.
 
 ### A pull request gets its own worktree
 
@@ -151,15 +152,24 @@ revrs --task <id> --round <round> --profile <p> --format compact --fail-on major
 echo "exit=$?"
 ```
 
-revrs first checks that each CLI it needs is installed, signed in and within its usage limit. If one is not, the log
-ends with `review not started`, the exit code is `2` and the round is still unused. Run the **same** round again:
+revrs first checks that each CLI it needs is installed, signed in and below `--quota-threshold` (default `90%`; `agy`
+checks `gemini-*` and `claude-*`/`gpt-*` quota groups separately). By default (`on-limit = auto`, `max-wait = 6h`),
+quota limits are recovered automatically: limited agents and stages move to the next healthy fallback runner (from
+`--fallback`, agent/profile `models:`, or another healthy runner allowed by `--only`) or wait for the provider's exact
+reset time up to `--max-wait`, without losing completed stages. Pass `--on-limit fail` when you want a quota limit to
+stop or degrade immediately for manual handling.
 
-- **A usage limit**: decide as section 3 says for a reviewer stopped by a limit, with the `--only` that the message names.
-  Leave out `agy` for an untrusted change. `--no-check` is for a user who pays for extra usage: never choose it yourself.
+If a review does not start, the log ends with `review not started`, the exit code is `2` and the round is still unused.
+Run the **same** round again:
+
+- **A usage limit** (under `--on-limit fail`, or when no fallback is free and the reset exceeds `--max-wait`): decide as
+  section 3 says for a reviewer stopped by a limit, with the `--only` that the message names. Leave out `agy` for an
+  untrusted change. `--no-check` is for a user who pays for extra usage: never choose it yourself.
 - **Not installed or not signed in**: tell the user what to install or where to sign in. When nobody can answer, use
   the `--only` that the message names, without `agy` for an untrusted change, and say so in the report.
 
 `revrs check --profile <p>` gives the same answer as JSON without a review, with the used share of each limit.
+Before `find` starts, stderr also logs a one-line `quota groups:` breakdown of agents, stages and peak usage.
 
 A review takes minutes; run it in the background if your harness allows and read the log only if it
 fails. Only the caller selects the profile. Consider risk before size.
@@ -175,13 +185,15 @@ the last log line.
 **Look at `degraded` before anything else, whatever the exit code.** If it is not empty, a reviewer
 did not report: the run is not evidence of a clean change, so stop and say which reviewer failed.
 
-**A reviewer stopped by a limit is the one exception.** `degraded_detail` gives each degraded agent's
-`executor` and `reason`. When every degraded agent's reason says rate limited or usage limit, it was lost
-to quota, not to the change: rerun the same profile with `--only` naming the profile's executors that hit
-no limit (`revrs config` shows each profile's roster and stage runners). Every agent and stage on a
-limited executor then runs on a kept one with its own lenses, so the review keeps its shape, and the
-compact report lists each moved agent in `moved_from` with the runner the profile named. Open the next
-round (`revrs new`) and copy the failed round's `input/` into it.
+**A reviewer stopped by a limit is the one exception.** With default `on-limit = auto`, revrs recovers most quota limits
+automatically and records any rerouted agent in `moved_from` (mention moved vendors in one line of the report when
+relevant). When `degraded` still holds quota-limited agents (for example under `--on-limit fail`, or when no fallback
+was available and waiting was skipped/exceeded `--max-wait`), `degraded_detail` gives each degraded agent's `executor`
+and `reason`. When every degraded agent's reason says rate limited or usage limit, it was lost to quota, not to the
+change: rerun the same profile with `--only` naming the profile's executors that hit no limit (`revrs config` shows each
+profile's roster and stage runners). Every agent and stage on a limited executor then runs on a kept one with its own
+lenses, so the review keeps its shape, and the compact report lists each moved agent in `moved_from` with the runner the
+profile named. Open the next round (`revrs new`) and copy the failed round's `input/` into it.
 For a keyed source round, verify the revision again and regenerate the key from the new input.
 Add `--reuse-find <source-round>` alongside `--only` to run only missing finders.
 Keep the combined results independent of earlier verdicts.

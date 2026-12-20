@@ -191,7 +191,7 @@ fn two_rounds_merge_verify_and_compare() {
 #[test]
 fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
     let b = Bench::new("degraded");
-    let (code, rep, err) = b.review("01", &["--fail-on", "critical"], &[("FAKE_CODEX_FAIL", "1")]);
+    let (code, rep, err) = b.review("01", &["--fail-on", "critical", "--on-limit", "fail"], &[("FAKE_CODEX_FAIL", "1")]);
     assert_eq!(code, 3, "one major finding is below a critical gate, and a partial review is not a clean one\n{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!(["adversarial"]));
     assert_eq!((rep["sources"]["reported"].as_i64(), rep["sources"]["expected"].as_i64()), (Some(1), Some(2)));
@@ -300,7 +300,7 @@ fn only_moves_a_peer_onto_a_kept_executor_and_keeps_its_lens() {
 fn a_claude_limit_degrades_its_agents_and_only_codex_reviews_without_claude() {
     let b = Bench::new("claude-limit");
     let limited = [("FAKE_CLAUDE_LIMIT", "1")];
-    let (code, rep, err) = b.review("01", &[], &limited);
+    let (code, rep, err) = b.review("01", &["--on-limit", "fail"], &limited);
     assert_eq!(code, 1, "the codex peer still reports a finding at the gate\n{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!(["bugs"]), "{err}");
     // the reason names the window and when it resets, so the caller knows how long to keep --only
@@ -448,7 +448,8 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
             std::fs::write(input.join("goal.md"), "another goal").unwrap();
         }
         let key = b.review_key(&input, rev);
-        let mut args = vec!["--task", "pr-1", "--round", run, "--profile", "focused", "--review-key", key.to_str().unwrap()];
+        let mut args =
+            vec!["--task", "pr-1", "--round", run, "--profile", "focused", "--on-limit", "fail", "--review-key", key.to_str().unwrap()];
         args.extend(extra);
         if run == "changed-runner" {
             return b.cmd(&args, &[("REVRS_CODEX_BIN", "unused-new-runner")]);
@@ -493,7 +494,7 @@ fn quota_retry_reuses_only_successes_and_checks_inputs_before_launch() {
 #[test]
 fn recorded_usage_limit_keeps_known_spend_separate_from_unknown_costs() {
     let b = Bench::new("costs");
-    let (_, report, _) = b.review("01", &[], &[("FAKE_CLAUDE_LIMIT", "1")]);
+    let (_, report, _) = b.review("01", &["--on-limit", "fail"], &[("FAKE_CLAUDE_LIMIT", "1")]);
     let recorded: Value = serde_json::from_str(include_str!("fixtures/claude-limit.jsonl").lines().last().unwrap()).unwrap();
     let cost = &report["sources"]["agents"][0]["cost"];
     assert_eq!(cost["known_usd"], recorded["total_cost_usd"]);
@@ -667,7 +668,7 @@ fn a_model_cli_that_cannot_work_stops_the_review_before_the_round_is_claimed() {
         let out = b.cmd(args, &env);
         (out.status.code().unwrap(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
-    let review = ["--task", "pr-1", "--round", "01", "--profile", "focused"];
+    let review = ["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "fail"];
     b.round("01");
     for (env, reason, rest) in [
         (env(&claude, &[]), "codex: not installed", "--only claude"),
@@ -723,7 +724,7 @@ fn a_round_that_cannot_start_is_not_called_unused() {
     let env = b.on_path(&["claude", "codex"], &[("FAKE_CODEX_CHECK", "limit")]);
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let refused = |round: &str| {
-        let out = b.cmd(&["--task", "pr-1", "--round", round, "--profile", "focused"], &env);
+        let out = b.cmd(&["--task", "pr-1", "--round", round, "--profile", "focused", "--on-limit", "fail"], &env);
         assert_eq!(out.status.code(), Some(2));
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
@@ -755,7 +756,7 @@ fn an_interrupt_during_the_check_ends_the_run_and_leaves_the_round() {
         cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         cmd.spawn().unwrap()
     };
-    let review = ["--task", "pr-1", "--round", "01", "--profile", "focused"];
+    let review = ["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "fail"];
     let asked = b.root.join("calls.jsonl.checks");
     for args in [&review[..], &["check", "--profile", "focused"]] {
         let _ = std::fs::remove_file(&asked);
@@ -795,7 +796,7 @@ fn a_dedupe_that_cannot_start_is_not_checked() {
 fn a_verifier_stopped_by_a_limit_says_so() {
     let b = Bench::new("verify-limit");
     b.profile("---\nmodel: claude\nagents:\n  - {name: bugs, lenses: [bugs], model: codex}\n---\n");
-    let (_, rep, err) = b.review("01", &[], &[("FAKE_CLAUDE_LIMIT", "1")]);
+    let (_, rep, err) = b.review("01", &["--on-limit", "fail"], &[("FAKE_CLAUDE_LIMIT", "1")]);
     let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
     assert!(warning.starts_with("verify src rate limited: "), "{warning}");
 }
@@ -807,12 +808,12 @@ fn a_limit_is_named_also_when_the_sandbox_refused_every_command() {
     let env = [("FAKE_CODEX_FAIL", "1"), ("FAKE_CODEX_REFUSED", "empty"), ("CODEX_HOME", home.to_str().unwrap())];
     // a finder: waiting for the reset helps, a fix of the sandbox does not
     b.profile("---\nmodel: claude\nagents:\n  - {name: bugs, lenses: [bugs], model: codex}\n---\n");
-    let (code, _, err) = b.review("01", &[], &env);
+    let (code, _, err) = b.review("01", &["--on-limit", "fail"], &env);
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("degraded: agent bugs rate limited: ") && !err.contains("sandbox"), "{err}");
     // a verifier
     b.profile("---\nmodel: codex\nagents:\n  - {name: bugs, lenses: [bugs], model: claude}\n---\n");
-    let (_, rep, err) = b.review("02", &[], &env);
+    let (_, rep, err) = b.review("02", &["--on-limit", "fail"], &env);
     let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
     assert!(warning.starts_with("verify src rate limited: ") && !warning.contains("sandbox"), "{warning}");
 }
@@ -878,7 +879,11 @@ fn a_reused_agent_is_not_checked() {
         let key = b.review_key(&b.root.join("repo/.revrs/tasks/pr-1").join(round).join("input"), "a");
         let env = b.on_path(names, fail);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let args = [&["--task", "pr-1", "--round", round, "--profile", "focused", "--review-key", key.to_str().unwrap()], extra].concat();
+        let args = [
+            &["--task", "pr-1", "--round", round, "--profile", "focused", "--on-limit", "fail", "--review-key", key.to_str().unwrap()],
+            extra,
+        ]
+        .concat();
         let out = b.cmd(&args, &env);
         (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
@@ -911,7 +916,7 @@ fn agy_check_respects_model_families_and_mid_run_limit_reports_rate_limited() {
 
     // Mid-run agy exit 3 third-party limit is classified as rate limited (not a generic crash)
     b.profile("---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs], model: agy/gemini-4-neon:high}\n---\n");
-    let (_, rep, err) = b.review("01", &[], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "verify")]);
+    let (_, rep, err) = b.review("01", &["--on-limit", "fail"], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "verify")]);
     let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
     assert!(warning.contains("rate limited: 5-hour third-party usage limit reached"), "{warning}");
 }
@@ -955,11 +960,11 @@ fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
            - {name: quality, lenses: [quality], model: agy/gemini-4-neon:high}\n\
          ---\n",
     );
-    // 1. Preflight fallback: Claude/GPT group at 100%, Gemini at 0% -> reroutes bugs + stages to Gemini
+    // 1. Default on-limit (auto): Claude/GPT group at 100%, Gemini at 0% -> reroutes bugs + stages to Gemini with no extra flag
     b.round("01");
     let env = b.on_path(&["agy"], &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_GEMINI_5H", "0")]);
     let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "auto"], &env_ref);
+    let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused"], &env_ref);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(1), "{err}");
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();

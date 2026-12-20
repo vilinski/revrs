@@ -15,10 +15,10 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 | `src/check.rs` | what each CLI says about itself before a review: installed, signed in, usage limit |
 | `src/task.rs` | every layout name, name validation, `revrs new` |
 | `src/archive.rs` | the claimed round, prior-round inventory, stats, cleanup |
-| `src/prompt.rs` | three-layer prompt tree, `model:` grammar, composition |
+| `src/prompt.rs` | three-layer prompt tree, `model:` / `models:` grammar, composition |
 | `src/finding.rs` | `Finding`, `Report`, stage schemas, compact encodings, fingerprints |
 | `src/exec/` | process supervision (`proc.rs`) and one decoder per CLI |
-| `src/pipeline/` | stagger, find, dedupe, verify, anchor check |
+| `src/pipeline/` | stagger, find, dedupe, verify, anchor check, quota recovery (`limit.rs`) |
 | `src/progress.rs` | stderr renderer |
 | `assets/` | embedded prompts, schemas, config template |
 | `tests/fixtures/` | recorded CLI output; `tests/fake/` stand-in CLIs for end-to-end runs |

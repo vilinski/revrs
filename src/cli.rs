@@ -19,13 +19,13 @@ const PROJECT_DIR: &str = ".revrs";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnLimit {
     /// Stop before starting (or degrade mid-run) and tell the caller what hit a limit.
-    #[default]
     Fail,
     /// Move limited agents and stages onto a healthy fallback runner; fail/degrade if none exists.
     Fallback,
     /// Wait for the quota limit to reset (up to `max-wait`) and retry on the same runner.
     Wait,
     /// Fall back to a healthy runner first; if none is available, wait for the earliest reset.
+    #[default]
     Auto,
 }
 
@@ -183,7 +183,7 @@ const KNOBS: [(&str, &str, &[&str]); 15] = [
     ("verify-floor", "none", &["none", "major", "critical"]),
     ("progress", "auto", &["auto", "full", "brief"]),
     ("fallback", "", &[]),
-    ("on-limit", "fail", &["fail", "fallback", "wait", "auto"]),
+    ("on-limit", "auto", &["fail", "fallback", "wait", "auto"]),
     ("max-wait", "6h", &[]),
     ("quota-threshold", "90", &[]),
 ];
