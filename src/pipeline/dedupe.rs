@@ -7,11 +7,13 @@
 //! cannot be reworded or lost on its way through.
 
 use super::find::{Fault, Source};
+use super::limit::Recovery;
 use super::{Ctx, Event, K_DONE, K_FINDINGS, K_NOTE, K_RETRIED, K_STARTED, MAX_ATTEMPTS};
+use crate::check::quota_group;
 use crate::exec::Request;
 use crate::finding::{self, Finding, KIND_PRE_EXISTING, KIND_QUESTION, Stage, StageRun, sev_weight};
 use crate::task;
-use crate::util::{de_str, de_strs};
+use crate::util::{de_str, de_strs, fmt_duration};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -64,7 +66,13 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
     }
 
     // resolved through the profile, not the set: a profile may override which binary groups the findings
-    let (stage, runner) = cfg.set.resolve_stage(cfg.profile, NAME).map_err(|e| format!("resolve dedupe stage: {e}"))?;
+    let (stage, mut runner) = cfg.set.resolve_stage(cfg.profile, NAME).map_err(|e| format!("resolve dedupe stage: {e}"))?;
+    let mut stage_note = String::new();
+    if let Some(next) = ctx.quota.resolve_initial(&runner, &cfg.cancel) {
+        ctx.emit(Event::new(K_NOTE, NAME, format!("{runner} quota limited, falling back to {next}")));
+        stage_note = format!("fallback: {next}");
+        runner = next;
+    }
     let vars = cfg.compose.with(&[("FINDINGS", finding::dedupe_block(&inputs)), ("SOURCES", sources_block(sources))]);
     let text = vars.render(&stage.body).map_err(|e| format!("compose dedupe prompt: {e}"))?;
     ctx.save(
@@ -73,11 +81,18 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
     );
     ctx.emit(Event::new(K_STARTED, NAME, format!("grouping {} findings", inputs.len())));
 
-    let mut stage_run =
-        StageRun { executor: runner.executor.clone(), model: runner.model.clone(), effort: runner.effort.clone(), ..Default::default() };
+    let mut stage_run = StageRun {
+        executor: runner.executor.clone(),
+        model: runner.model.clone(),
+        effort: runner.effort.clone(),
+        note: stage_note,
+        ..Default::default()
+    };
     // retried once: this is a single call standing between every finder's completed work and the report
-    let mut fault = String::new();
-    for n in 0..MAX_ATTEMPTS {
+    let mut normal_attempts = 0usize;
+    let mut waits_done = 0usize;
+    let mut tried_groups = vec![quota_group(&runner)];
+    let fault = loop {
         let req = Request {
             prompt: &text,
             model: &runner.model,
@@ -89,7 +104,7 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
         };
         let result = cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(NAME, false, kind, t));
         stage_run.record_attempt(&result);
-        match super::find::judge(NAME, result).and_then(|raw| parse(&raw).map_err(Fault::from)) {
+        let fault = match super::find::judge(NAME, result).and_then(|raw| parse(&raw).map_err(Fault::from)) {
             Ok(groups) => {
                 let (mut out, notes) = apply(&groups, &inputs);
                 for note in notes {
@@ -100,18 +115,67 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
                 out.stage = stage_run;
                 return Ok(out);
             }
-            Err(f) => {
-                fault = f.reason;
-                if !f.retry {
-                    break;
+            Err(f) if f.rate_limited => {
+                if cfg.cancel.is_set() {
+                    break f.reason;
+                }
+                match ctx.quota.on_rate_limit(&runner, f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
+                    Recovery::Fallback(next) => {
+                        ctx.emit(Event::new(K_NOTE, NAME, format!("{runner} rate limited, falling back to {next}")));
+                        stage_run.executor = next.executor.clone();
+                        stage_run.model = next.model.clone();
+                        stage_run.effort = next.effort.clone();
+                        stage_run.note = format!("fallback: {next}");
+                        runner = next;
+                        let g = quota_group(&runner);
+                        if !tried_groups.contains(&g) {
+                            tried_groups.push(g);
+                        }
+                        normal_attempts = 0;
+                        continue;
+                    }
+                    Recovery::Wait { runner: next, wait } => {
+                        waits_done += 1;
+                        ctx.emit(Event::new(
+                            K_NOTE,
+                            NAME,
+                            format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)),
+                        ));
+                        let ok = ctx.quota.wait(wait, &cfg.cancel, |rem| {
+                            ctx.emit(Event::new(K_NOTE, NAME, format!("still waiting for quota reset ({} left)", fmt_duration(rem))));
+                        });
+                        if !ok {
+                            break f.reason;
+                        }
+                        ctx.quota.clear_group(&next);
+                        if next != runner {
+                            stage_run.executor = next.executor.clone();
+                            stage_run.model = next.model.clone();
+                            stage_run.effort = next.effort.clone();
+                            stage_run.note = format!("fallback: {next}");
+                            runner = next;
+                        }
+                        normal_attempts = 0;
+                        continue;
+                    }
+                    Recovery::GiveUp(extra) => {
+                        if let Some(msg) = extra {
+                            ctx.emit(Event::new(K_NOTE, NAME, msg));
+                        }
+                        break f.reason;
+                    }
                 }
             }
-        }
-        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
-            break;
-        }
-        ctx.emit(Event::new(K_RETRIED, NAME, fault.clone()));
-    }
+            Err(f) => {
+                normal_attempts += 1;
+                if !f.retry || cfg.cancel.is_set() || normal_attempts >= MAX_ATTEMPTS {
+                    break f.reason;
+                }
+                f.reason
+            }
+        };
+        ctx.emit(Event::new(K_RETRIED, NAME, fault));
+    };
 
     if cfg.cancel.is_set() {
         return Err(format!("dedupe stage: {fault}"));

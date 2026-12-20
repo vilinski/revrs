@@ -88,25 +88,26 @@ fn able(
     authored: &Profile,
     asked: &[Runner],
     checked: &[check::Status],
+    threshold: f64,
     would_run: impl Fn(&[String]) -> Option<Vec<Runner>>,
     mut ask: impl FnMut(&[Runner]) -> Vec<check::Status>,
 ) -> Vec<String> {
     if checked.iter().all(|s| s.problem.is_none()) {
         return vec![];
     }
-    let mut known: Vec<(Runner, bool)> = asked.iter().map(|r| (r.clone(), works(r, checked))).collect();
-    let first = offer(&checked.iter().collect::<Vec<_>>(), &mut known, &would_run, &mut ask);
+    let mut known: Vec<(Runner, bool)> = asked.iter().map(|r| (r.clone(), works(r, checked, threshold))).collect();
+    let first = offer(&checked.iter().collect::<Vec<_>>(), threshold, &mut known, &would_run, &mut ask);
     let others: Vec<Runner> = authored.runners().filter(|r| !checked.iter().any(|s| s.executor == r.executor)).cloned().collect();
     if !first.is_empty() || others.is_empty() {
         return first;
     }
     let more = ask(&others);
     known.extend(others.into_iter().map(|r| {
-        let ok = works(&r, &more);
+        let ok = works(&r, &more, threshold);
         (r, ok)
     }));
     let all: Vec<&check::Status> = checked.iter().chain(&more).collect();
-    offer(&all, &mut known, &would_run, &mut ask)
+    offer(&all, threshold, &mut known, &would_run, &mut ask)
 }
 
 /// The executors of `all` that can work, when the review that `--only` with them starts can work too. That
@@ -114,6 +115,7 @@ fn able(
 /// that is not in `known` (each runner asked so far and whether it can work) is asked first.
 fn offer(
     all: &[&check::Status],
+    threshold: f64,
     known: &mut Vec<(Runner, bool)>,
     would_run: &impl Fn(&[String]) -> Option<Vec<Runner>>,
     ask: &mut impl FnMut(&[Runner]) -> Vec<check::Status>,
@@ -127,16 +129,16 @@ fn offer(
     if !new.is_empty() {
         let said = ask(&new);
         known.extend(new.into_iter().map(|r| {
-            let ok = works(&r, &said);
+            let ok = works(&r, &said, threshold);
             (r, ok)
         }));
     }
     if runs.iter().all(|r| known.iter().any(|(k, ok)| *ok && same(k, r))) { able } else { vec![] }
 }
 
-/// Whether the executor of `runner` reported no problem in `said`.
-fn works<'a>(runner: &Runner, said: impl IntoIterator<Item = &'a check::Status>) -> bool {
-    said.into_iter().any(|s| s.executor == runner.executor && s.problem.is_none())
+/// Whether `runner` reported no problem in `said` at `threshold`.
+fn works<'a>(runner: &Runner, said: impl IntoIterator<Item = &'a check::Status>, threshold: f64) -> bool {
+    said.into_iter().any(|s| s.executor == runner.executor && s.problem_for(&runner.model, threshold).is_none())
 }
 
 /// `revrs check`: what the check before a review finds, without the review.
@@ -147,14 +149,15 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
     let workdir = cli::resolve_workdir(cli.workdir.as_deref())?;
-    let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, 100.0, &cancel);
+    let threshold = 100.0;
+    let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, threshold, &cancel);
     let checked = ask(&starts);
     let would_run = |only: &[String]| {
         let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
         let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
         runners(cli, set, &moved, &roster, |_| false).ok()
     };
-    let only = able(authored, &starts, &checked, would_run, ask);
+    let only = able(authored, &starts, &checked, threshold, would_run, ask);
     if cancel.is_set() {
         return Err(cancel.cause().into());
     }
@@ -178,9 +181,9 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let (task_name, round) = (cli.task.clone().ok_or("--task is required")?, cli.round.clone().unwrap_or_default());
     let rc = cli::resolve_context(cli, tasks_dir)?;
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
-    let (profile, stage_moves) = authored.only_with(&list(&cli.only), knobs.fallback.as_ref())?;
-    let profile = &profile;
-    let roster = set.roster(profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
+    let only_filter = list(&cli.only);
+    let (mut profile, mut stage_moves) = authored.only_with(&only_filter, knobs.fallback.as_ref())?;
+    let mut roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let watched = std::io::stderr().is_terminal();
     // Full progress also asks the model to narrate its work.
     let narrate = match knobs.get("progress") {
@@ -191,6 +194,24 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let key = crate::reuse::identity(cli, &rc, knobs, set, narrate)?;
     let reused = crate::reuse::load(cli, &rc, &key)?;
     let cached = |name: &str| reused.as_ref().and_then(|r| crate::reuse::successful(r, name));
+    // resolved before this round is claimed, so the round being written is never in its own inventory
+    let prior = archive::prior_rounds(&rc.task_dir).map_err(|e| format!("read prior rounds: {e}"))?;
+    let cancel = interruptible()?;
+    let threshold = 100.0;
+    let fallback_candidates =
+        authored.fallback_candidates(knobs.fallback.as_ref(), |r| only_filter.is_empty() || only_filter.contains(&r.executor));
+    // checked before the round is claimed, so the same round can start once the cause is gone
+    if !cli.no_check {
+        // a round that cannot be claimed says so itself: the message below calls the round unused
+        archive::free(&rc.task_dir.join(&round))?;
+        let (next_profile, next_roster, extra_moves) =
+            preflight(cli, knobs, set, authored, profile, roster, &fallback_candidates, &rc.workdir, &round, threshold, &cancel, |name| {
+                cached(name).is_some()
+            })?;
+        profile = next_profile;
+        roster = next_roster;
+        stage_moves.extend(extra_moves);
+    }
     let moves = roster
         .iter()
         .filter(|a| cached(&a.name).is_none() && !a.moved_from.is_empty())
@@ -201,34 +222,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         .chain(roster.iter().filter_map(|a| cached(&a.name).map(|s| format!("agent {} reused from {}", a.name, s.reused_from))))
         .chain(stage_moves)
         .collect();
-    // resolved before this round is claimed, so the round being written is never in its own inventory
-    let prior = archive::prior_rounds(&rc.task_dir).map_err(|e| format!("read prior rounds: {e}"))?;
-    let cancel = interruptible()?;
-    // checked before the round is claimed, so the same round can start once the cause is gone
-    if !cli.no_check {
-        // a round that cannot be claimed says so itself: the message below calls the round unused
-        archive::free(&rc.task_dir.join(&round))?;
-        let starts = runners(cli, set, profile, &roster, |name| cached(name).is_some())?;
-        let ask = |runners: &[Runner]| check::executors(runners, &rc.workdir, cli.preserve_api_key, 100.0, &cancel);
-        let checked = ask(&starts);
-        let would_run = |only: &[String]| {
-            let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
-            let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
-            runners(cli, set, &moved, &roster, |name| cached(name).is_some()).ok()
-        };
-        let only = able(authored, &starts, &checked, would_run, ask);
-        if cancel.is_set() {
-            return Err(cancel.cause().into());
-        }
-        let problems: Vec<String> = checked.iter().filter_map(|s| s.problem.as_ref().map(|p| format!("{}: {p}", s.executor))).collect();
-        if !problems.is_empty() {
-            let only = if only.is_empty() { String::new() } else { format!("with --only {}, or ", only.join(",")) };
-            return Err(format!(
-                "review not started: {}. Round {round} is still unused: run it again when this is solved, {only}with --no-check to start anyway",
-                problems.join("; ")
-            ));
-        }
-    }
+    let profile = &profile;
     let arc = Archive::new(tasks_dir, &task_name, &round).map_err(|e| format!("open run archive: {e}"))?;
 
     // the snapshot is the first post-claim artifact; the bytes are copied so the archive holds what
@@ -265,6 +259,12 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         workdir: rc.workdir.clone(),
         no_dedupe: cli.no_dedupe,
         no_verify: cli.no_verify,
+        no_check: cli.no_check,
+        preserve_api_key: cli.preserve_api_key,
+        on_limit: knobs.on_limit,
+        max_wait: knobs.max_wait,
+        quota_threshold: threshold,
+        fallback_candidates,
         narrate,
         stagger_delay: STAGGER_DELAY,
         // the floor an agent waits before its one retry, jittered up to twice that: a relaunch in the same
@@ -320,6 +320,135 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
 /// A comma-separated flag's values, trimmed, with the empty ones dropped.
 fn list(values: &[String]) -> Vec<String> {
     values.iter().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
+}
+
+/// Runs preflight executor checks before the round is claimed. Under `on-limit = fallback | wait | auto`,
+/// quota-blocked runners are transparently rerouted to healthy candidates or waited out until reset;
+/// non-quota problems (not installed, not signed in) always fail immediately.
+#[allow(clippy::too_many_arguments)]
+fn preflight(
+    cli: &Cli,
+    knobs: &Knobs,
+    set: &Set,
+    authored: &Profile,
+    profile: Profile,
+    roster: Vec<AgentSpec>,
+    fallback_candidates: &[Runner],
+    workdir: &Path,
+    round: &str,
+    threshold: f64,
+    cancel: &Cancel,
+    reused: impl Fn(&str) -> bool,
+) -> Result<(Profile, Vec<AgentSpec>, Vec<String>), String> {
+    const MAX_WAIT_PASSES: usize = 5;
+    let mut wait_spent = std::time::Duration::ZERO;
+    let mut wait_passes = 0usize;
+
+    loop {
+        let starts = runners(cli, set, &profile, &roster, &reused)?;
+        let ask = |list: &[Runner]| check::executors(list, workdir, cli.preserve_api_key, threshold, cancel);
+        let checked = ask(&starts);
+        if cancel.is_set() {
+            return Err(cancel.cause().into());
+        }
+        let problems: Vec<String> = checked.iter().filter_map(|s| s.problem.as_ref().map(|p| format!("{}: {p}", s.executor))).collect();
+        if problems.is_empty() {
+            return Ok((profile, roster, vec![]));
+        }
+
+        // Check whether every failing runner is blocked strictly by a quota limit (never wait or
+        // silently reroute past missing binaries or logged-out accounts).
+        let blocked_runners: Vec<&Runner> = starts
+            .iter()
+            .filter(|r| checked.iter().find(|s| s.executor == r.executor).is_some_and(|s| s.problem_for(&r.model, threshold).is_some()))
+            .collect();
+        let all_quota = !blocked_runners.is_empty()
+            && blocked_runners
+                .iter()
+                .all(|r| checked.iter().find(|s| s.executor == r.executor).is_some_and(|s| s.is_quota_problem(&r.model, threshold)));
+
+        if knobs.on_limit == cli::OnLimit::Fail || !all_quota {
+            let would_run = |only: &[String]| {
+                let (moved, _) = authored.only_with(only, knobs.fallback.as_ref()).ok()?;
+                let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
+                runners(cli, set, &moved, &roster, &reused).ok()
+            };
+            let only = able(authored, &starts, &checked, threshold, would_run, ask);
+            if cancel.is_set() {
+                return Err(cancel.cause().into());
+            }
+            let only = if only.is_empty() { String::new() } else { format!("with --only {}, or ", only.join(",")) };
+            return Err(format!(
+                "review not started: {}. Round {round} is still unused: run it again when this is solved, {only}with --no-check to start anyway",
+                problems.join("; ")
+            ));
+        }
+
+        // Gather live status for any fallback candidate executors not yet queried.
+        let mut statuses = checked;
+        if knobs.on_limit.allow_fallback() {
+            let extra_runners: Vec<Runner> =
+                fallback_candidates.iter().filter(|c| !statuses.iter().any(|s| s.executor == c.executor)).cloned().collect();
+            if !extra_runners.is_empty() {
+                statuses.extend(ask(&extra_runners));
+                if cancel.is_set() {
+                    return Err(cancel.cause().into());
+                }
+            }
+            let is_healthy = |r: &Runner| {
+                statuses.iter().find(|s| s.executor == r.executor).is_some_and(|s| s.problem_for(&r.model, threshold).is_none())
+            };
+            if let Some(target) = fallback_candidates.iter().find(|c| is_healthy(c)) {
+                let (moved_profile, extra_stage_moves) = profile.reroute("quota limited", is_healthy, Some(target))?;
+                let moved_roster = set.roster(&moved_profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
+                return Ok((moved_profile, moved_roster, extra_stage_moves));
+            }
+        }
+
+        if !knobs.on_limit.allow_wait() {
+            return Err(format!(
+                "review not started: {} (no healthy fallback available). Round {round} is still unused: run it again when this is solved, or with --no-check to start anyway",
+                problems.join("; ")
+            ));
+        }
+
+        wait_passes += 1;
+        if wait_passes > MAX_WAIT_PASSES {
+            return Err(format!(
+                "review not started: {} (quota limit persisted after waiting). Round {round} is still unused",
+                problems.join("; ")
+            ));
+        }
+
+        let earliest_reset = blocked_runners
+            .iter()
+            .copied()
+            .chain(if knobs.on_limit == cli::OnLimit::Auto { fallback_candidates.iter() } else { [].iter() })
+            .filter_map(|r| statuses.iter().find(|s| s.executor == r.executor).and_then(|s| s.reset_at_for(&r.model, threshold)))
+            .min();
+        let mut wait = pipeline::limit::duration_until(earliest_reset);
+        if wait_passes > 1 && wait < std::time::Duration::from_secs(1) {
+            wait = std::time::Duration::from_secs(1);
+        }
+        let remaining_budget = knobs.max_wait.saturating_sub(wait_spent);
+        if knobs.max_wait.is_zero() || wait > remaining_budget {
+            return Err(format!(
+                "review not started: {}; quota reset in {} exceeds --max-wait {}. Round {round} is still unused",
+                problems.join("; "),
+                crate::util::fmt_duration(wait),
+                crate::util::fmt_duration(knobs.max_wait),
+            ));
+        }
+        eprintln!("quota limited ({}); waiting {} for reset (Ctrl-C to cancel)", problems.join("; "), crate::util::fmt_duration(wait));
+        let started_wait = std::time::Instant::now();
+        let completed = pipeline::limit::sleep_with_heartbeats(wait, cancel, |rem| {
+            eprintln!("still waiting for quota reset ({} left)", crate::util::fmt_duration(rem));
+        });
+        if !completed {
+            return Err(cancel.cause().into());
+        }
+        wait_spent += started_wait.elapsed();
+    }
 }
 
 /// The round's record of itself: the resolved roster, what each agent and stage spent, and which file

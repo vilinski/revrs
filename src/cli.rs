@@ -15,6 +15,40 @@ pub const QUIET_IDLE: Duration = Duration::from_secs(300);
 pub const CONFIG_TEMPLATE: &str = include_str!("../assets/config.ini");
 const PROJECT_DIR: &str = ".revrs";
 
+/// Policy when a preflight check or running agent hits a quota or rate limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnLimit {
+    /// Stop before starting (or degrade mid-run) and tell the caller what hit a limit.
+    #[default]
+    Fail,
+    /// Move limited agents and stages onto a healthy fallback runner; fail/degrade if none exists.
+    Fallback,
+    /// Wait for the quota limit to reset (up to `max-wait`) and retry on the same runner.
+    Wait,
+    /// Fall back to a healthy runner first; if none is available, wait for the earliest reset.
+    Auto,
+}
+
+impl OnLimit {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "fail" => Ok(Self::Fail),
+            "fallback" => Ok(Self::Fallback),
+            "wait" => Ok(Self::Wait),
+            "auto" => Ok(Self::Auto),
+            _ => Err(format!("invalid --on-limit {s:?}, want one of [\"fail\", \"fallback\", \"wait\", \"auto\"]")),
+        }
+    }
+
+    pub fn allow_fallback(self) -> bool {
+        matches!(self, Self::Fallback | Self::Auto)
+    }
+
+    pub fn allow_wait(self) -> bool {
+        matches!(self, Self::Wait | Self::Auto)
+    }
+}
+
 #[derive(Parser, Debug, Default)]
 #[command(name = "revrs", version, about = "Runs a structured multi-agent review and returns findings on stdout")]
 pub struct Cli {
@@ -94,6 +128,12 @@ pub struct Cli {
     /// explicit fallback runner (<executor>[/<model>][:<effort>]) when --only or quota limits move agents or stages
     #[arg(long, global = true)]
     pub fallback: Option<String>,
+    /// what to do when a quota or rate limit is hit: fail | fallback | wait | auto
+    #[arg(long, global = true)]
+    pub on_limit: Option<String>,
+    /// maximum total time to wait for quota resets under --on-limit wait|auto (e.g. 6h, 30m, 0)
+    #[arg(long, global = true)]
+    pub max_wait: Option<String>,
 
     /// how long an agent waits before its one retry; a test seam, not a tuning knob
     #[arg(long, global = true, hide = true, default_value = "5s")]
@@ -127,7 +167,7 @@ pub enum Cmd {
 
 /// Every INI-backed knob: its name, built-in value and accepted vocabulary (empty accepts anything the
 /// type parses). One table, so the flag set, the config file and `revrs config` cannot disagree.
-const KNOBS: [(&str, &str, &[&str]); 12] = [
+const KNOBS: [(&str, &str, &[&str]); 14] = [
     ("idle-timeout", "2m", &[]),
     ("hard-timeout", "20m", &[]),
     ("max-parallel", "6", &[]),
@@ -140,6 +180,8 @@ const KNOBS: [(&str, &str, &[&str]); 12] = [
     ("verify-floor", "none", &["none", "major", "critical"]),
     ("progress", "auto", &["auto", "full", "brief"]),
     ("fallback", "", &[]),
+    ("on-limit", "fail", &["fail", "fallback", "wait", "auto"]),
+    ("max-wait", "6h", &[]),
 ];
 
 /// The runtime knobs as resolved, with the layer that supplied each.
@@ -153,6 +195,8 @@ pub struct Knobs {
     pub verify_groups: usize,
     /// explicit fallback runner when `--only` or quota limits move agents or stages
     pub fallback: Option<crate::prompt::Runner>,
+    pub on_limit: OnLimit,
+    pub max_wait: Duration,
     /// ./.revrs, absent when it does not exist or is the same directory as the user layer
     pub project_dir: Option<PathBuf>,
     /// --config-dir, or ~/.config/revrs
@@ -187,7 +231,7 @@ impl Knobs {
         // one directory loaded as two layers would make the layer origins wrong
         let project_dir = (project.is_dir() && !same(&project, &user_dir)).then_some(project);
 
-        let flags: [(&str, &Option<String>); 12] = [
+        let flags: [(&str, &Option<String>); 14] = [
             ("idle-timeout", &cli.idle_timeout),
             ("hard-timeout", &cli.hard_timeout),
             ("max-parallel", &cli.max_parallel),
@@ -200,6 +244,8 @@ impl Knobs {
             ("verify-floor", &cli.verify_floor),
             ("progress", &cli.progress),
             ("fallback", &cli.fallback),
+            ("on-limit", &cli.on_limit),
+            ("max-wait", &cli.max_wait),
         ];
         let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
         let mut origins: BTreeMap<&'static str, &'static str> = BTreeMap::new();
@@ -260,6 +306,8 @@ impl Knobs {
             max_parallel: num("max-parallel")?,
             verify_groups: num("verify-groups")?,
             fallback,
+            on_limit: OnLimit::parse(&values["on-limit"])?,
+            max_wait: dur("max-wait")?,
             values,
             origins,
             project_dir,

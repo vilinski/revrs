@@ -1,14 +1,16 @@
 //! The verify stage: one agent per group, each seeing only its own findings so it cannot anchor on a
 //! neighbouring one. Every finding comes back with a verdict and is routed by it.
 
+use super::limit::Recovery;
 use super::{Ctx, Event, K_DEGRADED, K_DONE, K_NOTE, K_STARTED};
+use crate::check::quota_group;
 use crate::exec::Request;
 use crate::finding::{
     self, CONFIRMED, Finding, IMMATERIAL, PRE_EXISTING, REFINED, REJECTED, Report, Stage, StageRun, UNVERIFIED, sev_weight,
 };
 use crate::prompt::Runner;
 use crate::task;
-use crate::util::{de_int, de_str};
+use crate::util::{de_int, de_str, fmt_duration};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
@@ -110,7 +112,13 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
         // resolved through the profile, not the set: a profile may override which binary verifies. A
         // prompt tree that does not compose is a config error every group would hit identically, so it
         // fails the run rather than degrading each group in turn.
-        let (prompt, runner) = cfg.set.resolve_stage(cfg.profile, "verify").map_err(|e| format!("resolve verify stage: {e}"))?;
+        let (prompt, mut runner) = cfg.set.resolve_stage(cfg.profile, "verify").map_err(|e| format!("resolve verify stage: {e}"))?;
+        let mut stage_note = String::new();
+        if let Some(next) = ctx.quota.resolve_initial(&runner, &cfg.cancel) {
+            ctx.emit(Event::new(K_NOTE, "verify", format!("{runner} quota limited, falling back to {next}")));
+            stage_note = format!("fallback: {next}");
+            runner = next;
+        }
         name_groups(&mut groups);
         let mut texts = Vec::new();
         for g in &groups {
@@ -139,7 +147,11 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
                 .collect();
             handles.into_iter().map(|h| h.join().expect("a verifier thread does not panic")).collect()
         });
-        stage = StageRun { executor: runner.executor, model: runner.model, effort: runner.effort, ..totals.into_inner().unwrap() };
+        let mut totals = totals.into_inner().unwrap();
+        if totals.note.is_empty() {
+            totals.note = stage_note;
+        }
+        stage = StageRun { executor: runner.executor, model: runner.model, effort: runner.effort, ..totals };
     }
 
     let (judged, failed): (Vec<_>, Vec<_>) = judged.into_iter().unzip();
@@ -167,28 +179,95 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
     if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
         return fail(e);
     }
+    let mut active = runner.clone();
+    if let Some(next) = ctx.quota.resolve_initial(&active, &ctx.cfg.cancel) {
+        ctx.emit(Event::new(K_NOTE, &agent, format!("{active} quota limited, falling back to {next}")));
+        totals.lock().unwrap().note = format!("fallback: {next}");
+        active = next;
+    }
     ctx.emit(Event::new(K_STARTED, &agent, g.keys.join(", ")));
-    let req = Request {
-        prompt: text,
-        model: &runner.model,
-        effort: &runner.effort,
-        schema: Some(finding::schema(Stage::Verify)),
-        raw: None,
-        raw_err: None,
-        cancel: &ctx.cfg.cancel,
-    };
-    let result = ctx.cfg.runners.get(&runner.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));
-    ctx.stagger.release();
-    totals.lock().unwrap().record_attempt(&result);
-    let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
-    let blind = result.as_ref().is_ok_and(crate::exec::RunResult::blind);
     let who = format!("verify {}", g.name);
-    let result = result.and_then(crate::exec::RunResult::checked).map_err(|e| format!("{who}: {e}"));
-    let raw = match super::find::judge(&who, result) {
-        Ok(raw) if !refused => raw,
-        Err(f) if !blind => return fail(f.reason),
-        // a verdict given without reading the code could reject a real finding
-        _ => return fail(format!("{who} could not read the code: its sandbox refused to start every command")),
+    let mut tried_groups = vec![quota_group(&active)];
+    let mut waits_done = 0usize;
+    let raw = loop {
+        let req = Request {
+            prompt: text,
+            model: &active.model,
+            effort: &active.effort,
+            schema: Some(finding::schema(Stage::Verify)),
+            raw: None,
+            raw_err: None,
+            cancel: &ctx.cfg.cancel,
+        };
+        let result = ctx.cfg.runners.get(&active.executor).run(req, &|kind, t| ctx.forward(&agent, false, kind, t));
+        totals.lock().unwrap().record_attempt(&result);
+        let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
+        let blind = result.as_ref().is_ok_and(crate::exec::RunResult::blind);
+        let result = result.and_then(crate::exec::RunResult::checked).map_err(|e| format!("{who}: {e}"));
+        match super::find::judge(&who, result) {
+            Ok(raw) if !refused => {
+                ctx.stagger.release();
+                break raw;
+            }
+            Err(f) if !blind && f.rate_limited => {
+                if ctx.cfg.cancel.is_set() {
+                    ctx.stagger.release();
+                    return fail(f.reason);
+                }
+                match ctx.quota.on_rate_limit(&active, f.reset_at, &tried_groups, waits_done, &ctx.cfg.cancel) {
+                    Recovery::Fallback(next) => {
+                        ctx.emit(Event::new(K_NOTE, &agent, format!("{active} rate limited, falling back to {next}")));
+                        totals.lock().unwrap().note = format!("fallback: {next}");
+                        active = next;
+                        let grp = quota_group(&active);
+                        if !tried_groups.contains(&grp) {
+                            tried_groups.push(grp);
+                        }
+                        continue;
+                    }
+                    Recovery::Wait { runner: next, wait } => {
+                        waits_done += 1;
+                        ctx.stagger.release();
+                        ctx.emit(Event::new(
+                            K_NOTE,
+                            &agent,
+                            format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)),
+                        ));
+                        let ok = ctx.quota.wait(wait, &ctx.cfg.cancel, |rem| {
+                            ctx.emit(Event::new(K_NOTE, &agent, format!("still waiting for quota reset ({} left)", fmt_duration(rem))));
+                        });
+                        if !ok {
+                            return fail(format!("wait for quota reset: {}", ctx.cfg.cancel.cause()));
+                        }
+                        ctx.quota.clear_group(&next);
+                        if next != active {
+                            totals.lock().unwrap().note = format!("fallback: {next}");
+                            active = next;
+                        }
+                        if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
+                            return fail(e);
+                        }
+                        continue;
+                    }
+                    Recovery::GiveUp(extra) => {
+                        if let Some(msg) = extra {
+                            ctx.emit(Event::new(K_NOTE, &agent, msg));
+                        }
+                        ctx.stagger.release();
+                        return fail(f.reason);
+                    }
+                }
+            }
+            Err(f) if !blind => {
+                ctx.stagger.release();
+                return fail(f.reason);
+            }
+            // a verdict given without reading the code could reject a real finding
+            _ => {
+                ctx.stagger.release();
+                return fail(format!("{who} could not read the code: its sandbox refused to start every command"));
+            }
+        }
     };
     match apply(g, &raw) {
         Ok(out) => {

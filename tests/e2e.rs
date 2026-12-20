@@ -943,3 +943,115 @@ fn only_agy_moves_codex_peer_to_gemini_not_third_party_claude() {
     assert_eq!(peer["requested_model"], "gemini-4-flash");
     assert_eq!(peer["effort"], "medium");
 }
+
+#[test]
+fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
+    let b = Bench::new("unattended-fallback");
+    b.profile(
+        "---\n\
+         model: agy/claude-opus-5-5:high\n\
+         agents:\n\
+           - {name: bugs, lenses: [bugs]}\n\
+           - {name: quality, lenses: [quality], model: agy/gemini-4-neon:high}\n\
+         ---\n",
+    );
+    // 1. Preflight fallback: Claude/GPT group at 100%, Gemini at 0% -> reroutes bugs + stages to Gemini
+    b.round("01");
+    let env = b.on_path(&["agy"], &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_GEMINI_5H", "0")]);
+    let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "auto"], &env_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
+    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap();
+    assert_eq!(bugs["requested_model"], "gemini-4-neon");
+    assert_eq!(bugs["moved_from"], "agy/claude-opus-5-5:high");
+    assert!(err.contains("quota limited, runs on agy/gemini-4-neon:high"), "{err}");
+
+    // 2. Mid-run verify fallback (reproduces the incident: find+dedupe succeed on claude, verify hits exit 3)
+    let (code, rep, err) =
+        b.review("02", &["--on-limit", "auto"], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "verify")]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
+    assert!(rep.get("warnings").is_none_or(|w| w.as_array().is_none_or(Vec::is_empty)), "{rep}");
+    assert!(rep["findings"].as_array().unwrap().iter().all(|f| f["verdict"] == "confirmed"), "{rep}");
+    assert!(err.contains("rate limited, falling back to agy/gemini-4-neon:high"), "{err}");
+
+    // 3. Mid-run find fallback: bugs hits limit during find and falls back to Gemini cleanly
+    let (code, rep, err) =
+        b.review("03", &["--on-limit", "fallback"], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "find")]);
+    assert_eq!(code, 1, "{err}");
+    assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
+    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap();
+    assert_eq!(bugs["requested_model"], "gemini-4-neon");
+    assert_eq!(bugs["moved_from"], "agy/claude-opus-5-5:high");
+}
+
+#[test]
+fn on_limit_wait_waits_for_reset_respects_max_wait_and_cancels_on_sigint() {
+    let b = Bench::new("unattended-wait");
+    b.profile("---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n");
+
+    // 1. Mid-run wait: verify hits limit with Resets in 500ms once, waits, retries, succeeds
+    let once = b.root.join("once-mid");
+    let (code, rep, err) = b.review(
+        "01",
+        &["--on-limit", "auto", "--max-wait", "30s"],
+        &[
+            ("FAKE_AGY_LIMIT_MODEL", "claude"),
+            ("FAKE_AGY_LIMIT_STAGE", "verify"),
+            ("FAKE_AGY_RESET_IN", "500ms"),
+            ("FAKE_AGY_LIMIT_ONCE_FILE", once.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(rep.get("warnings").is_none_or(|w| w.as_array().is_none_or(Vec::is_empty)), "{rep}");
+    assert!(rep["findings"].as_array().unwrap().iter().all(|f| f["verdict"] == "confirmed"), "{rep}");
+    assert!(err.contains("waiting ") && err.contains("for quota reset"), "{err}");
+
+    // 2. Preflight wait: usage reports 100% resetting in 1s, waits, rechecks, succeeds
+    b.round("02");
+    let state = b.root.join("usage-state");
+    let env = b.on_path(
+        &["agy"],
+        &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_RESET_OFFSET_SECS", "1"), ("FAKE_AGY_USAGE_STATE", state.to_str().unwrap())],
+    );
+    let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = b.cmd(&["--task", "pr-1", "--round", "02", "--profile", "focused", "--on-limit", "wait", "--max-wait", "30s"], &env_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("waiting ") && err.contains("for reset"), "{err}");
+
+    // 3. Exceeding --max-wait fails fast and leaves the round unused
+    b.round("03");
+    let env_long = b.on_path(&["agy"], &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_RESET_OFFSET_SECS", "3600")]);
+    let env_long_ref: Vec<(&str, &str)> = env_long.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = b.cmd(&["--task", "pr-1", "--round", "03", "--profile", "focused", "--on-limit", "wait", "--max-wait", "10s"], &env_long_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(out.stdout.is_empty());
+    assert!(err.contains("exceeds --max-wait 10s") && err.contains("Round 03 is still unused"), "{err}");
+    assert!(!b.root.join("repo/.revrs/tasks/pr-1/03/manifest.json").exists());
+
+    // 4. SIGINT during preflight wait exits promptly with empty stdout and leaves the round unused
+    let child = b
+        .command(&["--task", "pr-1", "--round", "03", "--profile", "focused", "--on-limit", "wait", "--max-wait", "2h"], &env_long_ref)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let checks = b.root.join("calls.jsonl.checks");
+    let start = std::time::Instant::now();
+    while !std::fs::read_to_string(&checks).is_ok_and(|s| s.lines().count() >= 4) {
+        assert!(start.elapsed().as_secs() < 10, "agy check never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0), "{err}");
+    assert!(err.contains("interrupt") && start.elapsed().as_secs() < 10, "{err}");
+    assert!(!b.root.join("repo/.revrs/tasks/pr-1/03/manifest.json").exists());
+}

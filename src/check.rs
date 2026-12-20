@@ -310,7 +310,7 @@ fn exhausted(limits: &[Limit], threshold: f64, counts: impl Fn(&Limit) -> bool) 
 /// Extracts a relative reset duration such as `"Resets in 4h53m3s."` or `"try again in 30s"`.
 pub fn parse_reset_in(msg: &str) -> Option<Duration> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?i)\b(?:resets?|try again)\s+in\s+((?:\d+(?:\.\d+)?(?:h|m|s|ms))+)").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\b(?:resets?|try again)\s+in\s+((?:\d+(?:\.\d+)?(?:ms|us|ns|h|m|s))+)").unwrap());
     let cap = re.captures(msg)?;
     crate::util::parse_duration(&cap[1]).ok()
 }
@@ -708,6 +708,7 @@ mod tests {
             Some(Duration::from_secs(4 * 3600 + 53 * 60 + 3))
         );
         assert_eq!(parse_reset_in("try again in 30s"), Some(Duration::from_secs(30)));
+        assert_eq!(parse_reset_in("Resets in 500ms."), Some(Duration::from_millis(500)));
         assert_eq!(parse_reset_in("no duration here"), None);
         assert!(parse_reset_at("five_hour limit reached, resets 2026-12-20 17:26 +01:00").is_some());
         assert!(parse_reset_at("try again at Dec 10th, 2026 8:48 AM.").is_some());

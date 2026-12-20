@@ -7,6 +7,7 @@
 pub mod anchor;
 mod dedupe;
 mod find;
+pub mod limit;
 mod verify;
 
 use crate::archive::Archive;
@@ -46,6 +47,12 @@ pub struct Config<'a> {
     pub workdir: PathBuf,
     pub no_dedupe: bool,
     pub no_verify: bool,
+    pub no_check: bool,
+    pub preserve_api_key: bool,
+    pub on_limit: crate::cli::OnLimit,
+    pub max_wait: Duration,
+    pub quota_threshold: f64,
+    pub fallback_candidates: Vec<crate::prompt::Runner>,
     /// Whether the executors append the narration contract; decides what the archived prompt holds.
     pub narrate: bool,
     pub stagger_delay: Duration,
@@ -148,6 +155,7 @@ struct Ctx<'a> {
     /// The first archive failure. A half-written archive fails the run: a report next to one reads as complete.
     err: Mutex<Option<String>>,
     stagger: Stagger,
+    quota: limit::QuotaGuard,
 }
 
 impl Ctx<'_> {
@@ -269,6 +277,15 @@ pub fn run(cfg: &Config<'_>, tx: Sender<Event>) -> Result<Report, String> {
         err: Mutex::new(log.as_ref().err().cloned()),
         log: Mutex::new(log.ok()),
         stagger: Stagger::new(cfg.stagger_delay, cfg.max_parallel),
+        quota: limit::QuotaGuard::new(
+            cfg.on_limit,
+            cfg.max_wait,
+            cfg.quota_threshold,
+            cfg.fallback_candidates.clone(),
+            cfg.no_check,
+            cfg.workdir.clone(),
+            cfg.preserve_api_key,
+        ),
     };
     let out = stages(&ctx);
     if let Some(f) = ctx.log.lock().unwrap().as_mut() {

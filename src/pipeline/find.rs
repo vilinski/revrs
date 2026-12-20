@@ -1,10 +1,14 @@
 //! The find stage: every roster entry runs its own process and returns structured findings.
 
-use super::{Ctx, Event, K_DEGRADED, K_DONE, K_FINDINGS, K_RETRIED, K_STARTED, MAX_ATTEMPTS};
+use super::limit::Recovery;
+use super::{Ctx, Event, K_DEGRADED, K_DONE, K_FINDINGS, K_NOTE, K_RETRIED, K_STARTED, MAX_ATTEMPTS};
+use crate::check::quota_group;
 use crate::exec::{Request, RunResult};
 use crate::finding::{self, Finding, Report, SourceStat, SourceStatus, Stage};
-use crate::prompt::AgentSpec;
+use crate::prompt::{AgentSpec, Runner};
 use crate::task;
+use crate::util::fmt_duration;
+use chrono::{DateTime, Utc};
 use std::time::Duration;
 
 /// One agent's outcome. It carries the spec because the report needs the roster entry alongside what
@@ -104,12 +108,30 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
     if let Err(e) = ctx.stagger.acquire(index, &cfg.cancel) {
         return degrade(src, e);
     }
+    let mut active = spec.runner.clone();
+    let switch_runner = |src: &mut Source, active: &mut Runner, next: Runner| {
+        if src.stat.moved_from.is_empty() {
+            src.stat.moved_from = active.to_string();
+        }
+        src.stat.executor = next.executor.clone();
+        src.stat.requested_model = next.model.clone();
+        src.stat.effort = next.effort.clone();
+        *active = next;
+    };
+    if let Some(next) = ctx.quota.resolve_initial(&active, &cfg.cancel) {
+        ctx.emit(Event::new(K_NOTE, &spec.name, format!("{active} quota limited, falling back to {next}")));
+        switch_runner(&mut src, &mut active, next);
+    }
     // started means running, and is emitted after the slot is acquired for that reason
     ctx.emit(Event::new(K_STARTED, &spec.name, spec.lenses.join(", ")));
 
-    let mut fault = String::new();
-    for n in 0..MAX_ATTEMPTS {
-        let result = attempt(ctx, spec, &text, index == 0, n);
+    let mut normal_attempts = 0usize;
+    let mut attempt_idx = 0usize;
+    let mut waits_done = 0usize;
+    let mut tried_groups = vec![quota_group(&active)];
+    let fault = loop {
+        let result = attempt(ctx, spec, &active, &text, index == 0 && attempt_idx == 0, attempt_idx);
+        attempt_idx += 1;
         if index == 0 {
             // the leader's first attempt is over, whatever came of it: holding the rest of the roster
             // back for the remainder of the stagger delay would be waiting on a process that is gone
@@ -126,7 +148,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
         let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
         let blind = result.as_ref().is_ok_and(crate::exec::RunResult::blind);
         src.stat.sandbox_refused = refused;
-        match judge(&format!("agent {}", spec.name), result) {
+        let fault = match judge(&format!("agent {}", spec.name), result) {
             Ok(payload) => {
                 ctx.stagger.release();
                 return match parse(spec, &payload, &cfg.workdir) {
@@ -144,27 +166,69 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
                 };
             }
             // no retry: a relaunch meets the same sandbox
-            Err(_) if blind => {
-                fault = could_not_read(&spec.name);
-                break;
-            }
-            Err(f) => {
-                fault = f.reason;
-                if !f.retry {
-                    break;
+            Err(_) if blind => break could_not_read(&spec.name),
+            Err(f) if f.rate_limited => {
+                if cfg.cancel.is_set() {
+                    break f.reason;
+                }
+                match ctx.quota.on_rate_limit(&active, f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
+                    Recovery::Fallback(next) => {
+                        ctx.emit(Event::new(K_NOTE, &spec.name, format!("{active} rate limited, falling back to {next}")));
+                        switch_runner(&mut src, &mut active, next);
+                        let g = quota_group(&active);
+                        if !tried_groups.contains(&g) {
+                            tried_groups.push(g);
+                        }
+                        normal_attempts = 0;
+                        continue;
+                    }
+                    Recovery::Wait { runner: next, wait } => {
+                        waits_done += 1;
+                        ctx.stagger.release();
+                        ctx.emit(Event::new(
+                            K_NOTE,
+                            &spec.name,
+                            format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)),
+                        ));
+                        let ok = ctx.quota.wait(wait, &cfg.cancel, |rem| {
+                            ctx.emit(Event::new(K_NOTE, &spec.name, format!("still waiting for quota reset ({} left)", fmt_duration(rem))));
+                        });
+                        if !ok {
+                            return degrade(src, format!("wait for quota reset: {}", cfg.cancel.cause()));
+                        }
+                        ctx.quota.clear_group(&next);
+                        if next != active {
+                            switch_runner(&mut src, &mut active, next);
+                        }
+                        if let Err(e) = ctx.stagger.acquire(index.max(1), &cfg.cancel) {
+                            return degrade(src, e);
+                        }
+                        normal_attempts = 0;
+                        continue;
+                    }
+                    Recovery::GiveUp(extra) => {
+                        if let Some(msg) = extra {
+                            ctx.emit(Event::new(K_NOTE, &spec.name, msg));
+                        }
+                        break f.reason;
+                    }
                 }
             }
-        }
-        if cfg.cancel.is_set() || n == MAX_ATTEMPTS - 1 {
-            break;
-        }
+            Err(f) => {
+                normal_attempts += 1;
+                if !f.retry || cfg.cancel.is_set() || normal_attempts >= MAX_ATTEMPTS {
+                    break f.reason;
+                }
+                f.reason
+            }
+        };
         // the wait comes before the event, because retries are counted from agent_retried entries: a
         // cancellation while waiting must not record one that never relaunched
         if !retry_pause(ctx) {
-            break;
+            break fault;
         }
-        ctx.emit(Event::new(K_RETRIED, &spec.name, fault.clone()));
-    }
+        ctx.emit(Event::new(K_RETRIED, &spec.name, fault));
+    };
     ctx.stagger.release();
     degrade(src, fault)
 }
@@ -187,34 +251,41 @@ fn retry_pause(ctx: &Ctx<'_>) -> bool {
 
 /// One launch. A retry writes its own tee file: appending would splice its first line onto the stalled
 /// attempt's partial one, and truncating would discard the stream most worth having.
-fn attempt(ctx: &Ctx<'_>, spec: &AgentSpec, prompt: &str, leader: bool, n: usize) -> Result<RunResult, String> {
-    let ext = if spec.runner.executor == "codex" { "log" } else { "jsonl" };
-    let base = format!("{}/{}{}", task::AGENTS_DIR, spec.name, if n > 0 { ".retry" } else { "" });
+fn attempt(ctx: &Ctx<'_>, spec: &AgentSpec, runner: &Runner, prompt: &str, leader: bool, n: usize) -> Result<RunResult, String> {
+    let ext = if runner.executor == "codex" { "log" } else { "jsonl" };
+    let suffix = match n {
+        0 => String::new(),
+        1 => ".retry".into(),
+        k => format!(".retry-{k}"),
+    };
+    let base = format!("{}/{}{suffix}", task::AGENTS_DIR, spec.name);
     let open = |path: String, what: &str| ctx.cfg.archive.writer(&path).map_err(|e| format!("open {what} for {}: {e}", spec.name));
     let raw = open(format!("{base}.{ext}"), "raw output")?;
     // a CLI that fails says why on stderr (codex leaves stdout empty), so the archive keeps it for every one
     let raw_err = std::io::BufWriter::new(open(format!("{base}.stderr.log"), "raw stderr")?);
     let req = Request {
         prompt,
-        model: &spec.runner.model,
-        effort: &spec.runner.effort,
+        model: &runner.model,
+        effort: &runner.effort,
         schema: Some(finding::schema(Stage::Find)),
         raw: Some(Box::new(raw)),
         raw_err: Some(Box::new(raw_err)),
         cancel: &ctx.cfg.cancel,
     };
-    ctx.cfg.runners.get(&spec.runner.executor).run(req, &|kind, text| ctx.forward(&spec.name, leader, kind, text))
+    ctx.cfg.runners.get(&runner.executor).run(req, &|kind, text| ctx.forward(&spec.name, leader, kind, text))
 }
 
 /// Why an attempt delivered nothing, and whether a second attempt might deliver.
 pub(super) struct Fault {
     pub reason: String,
     pub retry: bool,
+    pub rate_limited: bool,
+    pub reset_at: Option<DateTime<Utc>>,
 }
 
 impl From<String> for Fault {
     fn from(reason: String) -> Self {
-        Fault { reason, retry: true }
+        Fault { reason, retry: true, rate_limited: false, reset_at: None }
     }
 }
 
@@ -229,7 +300,8 @@ pub(super) fn judge(who: &str, result: Result<RunResult, String>) -> Result<Stri
     if let Some(out) = res.structured.filter(|s| !s.trim().is_empty()) {
         return Ok(out);
     }
-    let retry = res.idle_timed_out || !res.rate_limited;
+    let rate_limited = !res.idle_timed_out && res.rate_limited;
+    let retry = !rate_limited;
     let reason = if res.idle_timed_out {
         format!("{who} stalled")
     } else if res.rate_limited {
@@ -239,7 +311,7 @@ pub(super) fn judge(who: &str, result: Result<RunResult, String>) -> Result<Stri
     } else {
         format!("{who} returned no structured output")
     };
-    Err(Fault { reason, retry })
+    Err(Fault { reason, retry, rate_limited, reset_at: rate_limited.then_some(res.rate_limit_reset_at).flatten() })
 }
 
 /// Turns one agent's structured output into findings, assigning both attribution fields here. `sources`
