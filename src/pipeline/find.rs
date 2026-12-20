@@ -98,30 +98,37 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             return degrade(src, e);
         }
     };
-    // archived post-substitution, exactly the bytes the process receives, the executor's own appended
-    // contract included: a reflection agent cannot judge a lens it cannot read
-    ctx.save(
-        &format!("{}/{}.md", task::AGENT_PROMPT_DIR, spec.name),
-        format!("{text}{}", ctx.schema_suffix(&spec.runner.executor, Stage::Find)).as_bytes(),
-    );
-
     if let Err(e) = ctx.stagger.acquire(index, &cfg.cancel) {
         return degrade(src, e);
     }
     let mut active = spec.runner.clone();
+    let save_prompt = |executor: &str| {
+        // archived post-substitution, exactly the bytes the process receives, the executor's own appended
+        // contract included: a reflection agent cannot judge a lens it cannot read
+        ctx.save(
+            &format!("{}/{}.md", task::AGENT_PROMPT_DIR, spec.name),
+            format!("{text}{}", ctx.schema_suffix(executor, Stage::Find)).as_bytes(),
+        );
+    };
     let switch_runner = |src: &mut Source, active: &mut Runner, next: Runner| {
+        let executor_changed = active.executor != next.executor;
         if src.stat.moved_from.is_empty() {
             src.stat.moved_from = active.to_string();
         }
         src.stat.executor = next.executor.clone();
         src.stat.requested_model = next.model.clone();
+        src.stat.actual_model.clear();
         src.stat.effort = next.effort.clone();
         *active = next;
+        if executor_changed {
+            save_prompt(&active.executor);
+        }
     };
     if let Some(next) = ctx.quota.resolve_initial(&active, &spec.fallbacks, &cfg.cancel) {
         ctx.emit(Event::new(K_NOTE, &spec.name, format!("{active} quota limited, falling back to {next}")));
         switch_runner(&mut src, &mut active, next);
     }
+    save_prompt(&active.executor);
     // started means running, and is emitted after the slot is acquired for that reason
     ctx.emit(Event::new(K_STARTED, &spec.name, spec.lenses.join(", ")));
 
@@ -132,11 +139,6 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
     let fault = loop {
         let result = attempt(ctx, spec, &active, &text, index == 0 && attempt_idx == 0, attempt_idx);
         attempt_idx += 1;
-        if index == 0 {
-            // the leader's first attempt is over, whatever came of it: holding the rest of the roster
-            // back for the remainder of the stagger delay would be waiting on a process that is gone
-            ctx.stagger.leader_started();
-        }
         src.stat.cost.attempt(&result);
         if let Ok(r) = &result {
             src.stat.tokens += r.tokens;
@@ -148,7 +150,13 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
         let refused = result.as_ref().is_ok_and(|r| r.sandbox_refused);
         let blind = result.as_ref().is_ok_and(crate::exec::RunResult::blind);
         src.stat.sandbox_refused = refused;
-        let fault = match judge(&format!("agent {}", spec.name), result) {
+        let judged = judge(&format!("agent {}", spec.name), result);
+        // Open the leader gate after recording any rate-limit exhaustion so followers immediately
+        // observe the exhausted quota group via `resolve_initial`.
+        if index == 0 && !matches!(&judged, Err(f) if f.rate_limited) {
+            ctx.stagger.leader_started();
+        }
+        let fault = match judged {
             Ok(payload) => {
                 ctx.stagger.release();
                 return match parse(spec, &payload, &cfg.workdir) {
@@ -169,9 +177,16 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
             Err(_) if blind => break could_not_read(&spec.name),
             Err(f) if f.rate_limited => {
                 if cfg.cancel.is_set() {
+                    if index == 0 {
+                        ctx.stagger.leader_started();
+                    }
                     break f.reason;
                 }
-                match ctx.quota.on_rate_limit(&active, &spec.fallbacks, f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
+                let recovery = ctx.quota.on_rate_limit(&active, &spec.fallbacks, f.reset_at, &tried_groups, waits_done, &cfg.cancel);
+                if index == 0 {
+                    ctx.stagger.leader_started();
+                }
+                match recovery {
                     Recovery::Fallback(next) => {
                         ctx.emit(Event::new(K_NOTE, &spec.name, format!("{active} rate limited, falling back to {next}")));
                         switch_runner(&mut src, &mut active, next);
@@ -196,7 +211,7 @@ fn agent(ctx: &Ctx<'_>, spec: &AgentSpec, index: usize) -> Source {
                         if !ok {
                             return degrade(src, format!("wait for quota reset: {}", cfg.cancel.cause()));
                         }
-                        ctx.quota.clear_group(&next);
+                        ctx.quota.clear_group(&next, Utc::now());
                         if next != active {
                             switch_runner(&mut src, &mut active, next);
                         }

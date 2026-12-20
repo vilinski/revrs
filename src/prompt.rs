@@ -247,10 +247,15 @@ impl Profile {
     }
 
     /// Moves every runner for which `keep` returns false onto the safest candidate for which `keep`
-    /// returns true. An agent with its own `models:` fallbacks tries those first before the profile-wide
-    /// fallback list. Preserves agent names, lenses, and existing `moved_from` provenance.
+    /// returns true. Precedence for moved agents is:
+    /// 1. explicit CLI/config `fallbacks`,
+    /// 2. per-agent `models:` fallbacks,
+    /// 3. profile `models:` fallbacks and remaining profile runners.
+    ///
+    /// Preserves agent names, lenses, and existing `moved_from` provenance.
     pub fn reroute(&self, reason: &str, keep: impl Fn(&Runner) -> bool, fallbacks: &[Runner]) -> Result<(Profile, Vec<String>), String> {
-        let default_target = self.fallback_candidates(fallbacks, &keep).into_iter().next();
+        let cli_target = fallbacks.iter().find(|r| !r.executor.is_empty() && keep(r)).cloned();
+        let default_target = cli_target.clone().or_else(|| self.fallback_candidates(&[], &keep).into_iter().next());
         let need_default = !keep(&self.runner) || self.stages.values().any(|r| !keep(r));
         if need_default && default_target.is_none() {
             return Err(format!("profile {}: no healthy fallback runner available", self.name));
@@ -275,11 +280,9 @@ impl Profile {
         }
         for a in &mut p.agents {
             if !keep(&a.runner) {
-                let target = a
-                    .fallbacks
-                    .iter()
-                    .find(|r| keep(r))
-                    .cloned()
+                let target = cli_target
+                    .clone()
+                    .or_else(|| a.fallbacks.iter().find(|r| keep(r)).cloned())
                     .or_else(|| default_target.clone())
                     .ok_or_else(|| format!("profile {}: no healthy fallback runner available for agent {}", self.name, a.name))?;
                 if a.moved_from.is_empty() {
@@ -875,10 +878,11 @@ agents:
         // Reject defining both `model` and `models` on the same profile or agent
         assert!(parse_profile("bad", "model: claude\nmodels: [codex]\nagents: []\n", String::new()).unwrap_err().contains("keep one"));
 
-        // CLI/config fallback list overrides profile models when allowed, and skips executors outside --only
-        let cli_fbs = vec![Runner::parse("codex/gpt-6.2-sol:low").unwrap(), Runner::parse("agy/gemini-4-flash:low").unwrap()];
-        let (moved_cli, _) = p.only_with(&["agy".into()], &cli_fbs).unwrap();
-        assert_eq!(moved_cli.agents.iter().find(|a| a.name == "adversarial-codex").unwrap().runner.to_string(), "agy/gemini-4-flash:low");
+        // CLI/config fallback overrides both profile and per-agent `models:` fallbacks when allowed,
+        // and skips executors outside --only
+        let cli_fbs = vec![Runner::parse("codex/gpt-6.2-sol:low").unwrap(), Runner::parse("agy/gemini-4-pro:low").unwrap()];
+        let (moved_cli, _) = p_models.only_with(&["agy".into()], &cli_fbs).unwrap();
+        assert_eq!(moved_cli.agents[1].runner.to_string(), "agy/gemini-4-pro:low", "CLI --fallback beats per-agent models:");
 
         // When only third-party agy runners exist, --only agy still falls back to them
         let claude_only =

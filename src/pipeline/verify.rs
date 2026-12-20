@@ -131,7 +131,13 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
             );
             texts.push(text);
         }
-        let totals = Mutex::new(StageRun::default());
+        let totals = Mutex::new(StageRun {
+            executor: runner.executor.clone(),
+            model: runner.model.clone(),
+            effort: runner.effort.clone(),
+            note: stage_note,
+            ..Default::default()
+        });
         judged = std::thread::scope(|s| {
             let handles: Vec<_> = groups
                 .iter()
@@ -147,11 +153,7 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
                 .collect();
             handles.into_iter().map(|h| h.join().expect("a verifier thread does not panic")).collect()
         });
-        let mut totals = totals.into_inner().unwrap();
-        if totals.note.is_empty() {
-            totals.note = stage_note;
-        }
-        stage = StageRun { executor: runner.executor, model: runner.model, effort: runner.effort, ..totals };
+        stage = totals.into_inner().unwrap();
     }
 
     let (judged, failed): (Vec<_>, Vec<_>) = judged.into_iter().unzip();
@@ -167,14 +169,28 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
     Ok(stage)
 }
 
-/// Runs one group. Verification is single-attempt: a verifier that fails leaves its group unverified
-/// rather than being relaunched, never drops the findings it was given, and returns why it failed, since
-/// `unverified` alone does not tell the caller that the next round would fail the same way.
+/// Runs one group. Verification is single-attempt for non-quota failures (never dropping findings and
+/// marking them `unverified`), while rate and usage limits recover through [`QuotaGuard`] (fallback or
+/// bounded reset wait).
 fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, totals: &Mutex<StageRun>) -> (Vec<Finding>, Option<String>) {
     let agent = format!("verify {}", g.shown);
     let fail = |err: String| {
         ctx.emit(Event::new(K_DEGRADED, &agent, err.clone()));
         (g.findings.iter().cloned().map(|f| Finding { verdict: UNVERIFIED.into(), ..f }).collect(), Some(err))
+    };
+    let record_switch = |active: &mut Runner, next: Runner| {
+        if active.executor != next.executor {
+            ctx.save(
+                &format!("{}/verify-{}.md", task::STAGE_PROMPT_DIR, g.name),
+                format!("{text}{}", ctx.schema_suffix(&next.executor, Stage::Verify)).as_bytes(),
+            );
+        }
+        let mut t = totals.lock().unwrap();
+        t.executor = next.executor.clone();
+        t.model = next.model.clone();
+        t.effort = next.effort.clone();
+        t.note = format!("fallback: {next}");
+        *active = next;
     };
     if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
         return fail(e);
@@ -182,8 +198,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
     let mut active = runner.clone();
     if let Some(next) = ctx.quota.resolve_initial(&active, &[], &ctx.cfg.cancel) {
         ctx.emit(Event::new(K_NOTE, &agent, format!("{active} quota limited, falling back to {next}")));
-        totals.lock().unwrap().note = format!("fallback: {next}");
-        active = next;
+        record_switch(&mut active, next);
     }
     ctx.emit(Event::new(K_STARTED, &agent, g.keys.join(", ")));
     let who = format!("verify {}", g.name);
@@ -217,8 +232,7 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
                 match ctx.quota.on_rate_limit(&active, &[], f.reset_at, &tried_groups, waits_done, &ctx.cfg.cancel) {
                     Recovery::Fallback(next) => {
                         ctx.emit(Event::new(K_NOTE, &agent, format!("{active} rate limited, falling back to {next}")));
-                        totals.lock().unwrap().note = format!("fallback: {next}");
-                        active = next;
+                        record_switch(&mut active, next);
                         let grp = quota_group(&active);
                         if !tried_groups.contains(&grp) {
                             tried_groups.push(grp);
@@ -239,10 +253,9 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
                         if !ok {
                             return fail(format!("wait for quota reset: {}", ctx.cfg.cancel.cause()));
                         }
-                        ctx.quota.clear_group(&next);
+                        ctx.quota.clear_group(&next, chrono::Utc::now());
                         if next != active {
-                            totals.lock().unwrap().note = format!("fallback: {next}");
-                            active = next;
+                            record_switch(&mut active, next);
                         }
                         if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
                             return fail(e);

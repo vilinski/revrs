@@ -103,7 +103,7 @@ impl Runner for Agy {
         res.raw = out.raw;
         res.exit_code = out.exit_code;
         res.idle_timed_out = out.idle_timed_out;
-        if res.exit_code != 0 && !res.rate_limited && !res.idle_timed_out && res.structured.is_none() {
+        if res.exit_code != 0 && !res.rate_limited && !res.idle_timed_out && res.structured.is_none() && !state.saw_result_error {
             let err_line = err_limit.into_inner().unwrap();
             if !err_line.is_empty() {
                 let msg = clamp(&flatten(&err_line));
@@ -123,6 +123,7 @@ struct Stream {
     texts: HashMap<i64, String>,
     structured: bool,
     shape: String,
+    saw_result_error: bool,
 }
 
 impl Stream {
@@ -136,6 +137,7 @@ impl Stream {
         } else if let Some(r) = ev.get("result").filter(|v| v.is_object()) {
             let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("");
             if s("status") == "ERROR" && !s("error").is_empty() {
+                self.saw_result_error = true;
                 let msg = clamp(&flatten(s("error")));
                 if is_rate_limit(&msg) {
                     self.res.rate_limited = true;

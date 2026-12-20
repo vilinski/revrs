@@ -51,7 +51,9 @@ pub struct Config<'a> {
     pub preserve_api_key: bool,
     pub on_limit: crate::cli::OnLimit,
     pub max_wait: Duration,
+    pub preflight_wait: Duration,
     pub quota_threshold: f64,
+    pub cli_fallbacks: Vec<crate::prompt::Runner>,
     pub fallback_candidates: Vec<crate::prompt::Runner>,
     pub allowed_executors: Vec<String>,
     /// Whether the executors append the narration contract; decides what the archived prompt holds.
@@ -281,7 +283,9 @@ pub fn run(cfg: &Config<'_>, tx: Sender<Event>) -> Result<Report, String> {
         quota: limit::QuotaGuard::new(
             cfg.on_limit,
             cfg.max_wait,
+            cfg.preflight_wait,
             cfg.quota_threshold,
+            cfg.cli_fallbacks.clone(),
             cfg.fallback_candidates.clone(),
             cfg.allowed_executors.clone(),
             cfg.no_check,

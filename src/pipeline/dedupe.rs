@@ -122,6 +122,12 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
                 match ctx.quota.on_rate_limit(&runner, &[], f.reset_at, &tried_groups, waits_done, &cfg.cancel) {
                     Recovery::Fallback(next) => {
                         ctx.emit(Event::new(K_NOTE, NAME, format!("{runner} rate limited, falling back to {next}")));
+                        if runner.executor != next.executor {
+                            ctx.save(
+                                &format!("{}/{NAME}.md", task::STAGE_PROMPT_DIR),
+                                format!("{text}{}", ctx.schema_suffix(&next.executor, Stage::Dedupe)).as_bytes(),
+                            );
+                        }
                         stage_run.executor = next.executor.clone();
                         stage_run.model = next.model.clone();
                         stage_run.effort = next.effort.clone();
@@ -147,8 +153,14 @@ pub(super) fn run(ctx: &Ctx<'_>, sources: &[Source]) -> Result<Output, String> {
                         if !ok {
                             break f.reason;
                         }
-                        ctx.quota.clear_group(&next);
+                        ctx.quota.clear_group(&next, chrono::Utc::now());
                         if next != runner {
+                            if runner.executor != next.executor {
+                                ctx.save(
+                                    &format!("{}/{NAME}.md", task::STAGE_PROMPT_DIR),
+                                    format!("{text}{}", ctx.schema_suffix(&next.executor, Stage::Dedupe)).as_bytes(),
+                                );
+                            }
                             stage_run.executor = next.executor.clone();
                             stage_run.model = next.model.clone();
                             stage_run.effort = next.effort.clone();

@@ -42,7 +42,7 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     if !num.is_empty() || !seen {
         return Err(format!("invalid duration {s:?}: want a number with a unit, such as 2m or 30s"));
     }
-    Ok(Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total).map_err(|_| format!("invalid duration {s:?}: out of range"))
 }
 
 /// Renders a duration for a log line: `2m0s`, `5m30s`, `450ms`.
@@ -229,6 +229,7 @@ mod tests {
         assert_eq!(parse_duration("0s").unwrap(), Duration::ZERO);
         assert!(parse_duration("12").is_err());
         assert!(parse_duration("3x").is_err());
+        assert!(parse_duration("10000000000000000h").is_err(), "out-of-range duration must error, never panic");
         assert_eq!(fmt_duration(Duration::from_secs(300)), "5m0s");
     }
 

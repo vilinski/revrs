@@ -334,7 +334,8 @@ showing how many agents and stages will draw from each quota group and their cur
     fallback runner (from `--fallback`, agent/profile `models:`, or another healthy kept runner,
     strictly respecting `--only`). If no healthy fallback remains, waits until the provider's exact
     reset time — provided it fits within `--max-wait` (default `6h`, which covers 5-hour windows
-    without hanging on multi-day weekly resets) — releasing parallel slots while sleeping and
+    without hanging on multi-day weekly resets; if a provider omits a parseable reset timestamp,
+    polls every 60s for a bounded number of attempts) — releasing parallel slots while sleeping and
     canceling cleanly on Ctrl-C.
   - `on-limit = fallback`: falls back across healthy quota groups, but fails/degrades instead of
     waiting when all groups are exhausted.

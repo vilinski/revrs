@@ -8,7 +8,7 @@ use crate::exec::Opts;
 use crate::exec::proc::{self, Lines, Live, Spec};
 use crate::prompt::Runner;
 use crate::util::Cancel;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -370,6 +370,13 @@ pub fn parse_reset_at(msg: &str) -> Option<DateTime<Utc>> {
     if let Some(d) = parse_reset_in(msg) {
         return chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd);
     }
+    static IN_RE: OnceLock<Regex> = OnceLock::new();
+    let in_re = IN_RE.get_or_init(|| Regex::new(r"(?i)^\s*in\s+((?:\d+(?:\.\d+)?(?:ms|us|ns|h|m|s))+)").unwrap());
+    if let Some(cap) = in_re.captures(msg) {
+        if let Ok(d) = crate::util::parse_duration(&cap[1]) {
+            return chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd);
+        }
+    }
     static LOCAL_RE: OnceLock<Regex> = OnceLock::new();
     let local_re = LOCAL_RE.get_or_init(|| Regex::new(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+[+-]\d{2}:\d{2})").unwrap());
     if let Some(cap) = local_re.captures(msg) {
@@ -394,6 +401,56 @@ pub fn parse_reset_at(msg: &str) -> Option<DateTime<Utc>> {
                 return Some(dt.to_utc());
             }
         }
+    }
+    // Claude `/usage` format: e.g. `Dec 18 at 12:50am (Europe/Berlin)` or `Dec 22 at 4pm (Europe/Berlin)`.
+    // Resolved in local time, rolling forward a year when the calendar date is already in the past.
+    static CLAUDE_RE: OnceLock<Regex> = OnceLock::new();
+    let claude_re =
+        CLAUDE_RE.get_or_init(|| Regex::new(r"(?i)\b([A-Z][a-z]{2})\s+(\d{1,2})\s+at\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b").unwrap());
+    if let Some(cap) = claude_re.captures(msg) {
+        let month = match cap[1].to_ascii_lowercase().as_str() {
+            "jan" => 1,
+            "feb" => 2,
+            "mar" => 3,
+            "apr" => 4,
+            "may" => 5,
+            "jun" => 6,
+            "jul" => 7,
+            "aug" => 8,
+            "sep" => 9,
+            "oct" => 10,
+            "nov" => 11,
+            "dec" => 12,
+            _ => return None,
+        };
+        let day: u32 = cap[2].parse().ok()?;
+        let hour12: u32 = cap[3].parse().ok()?;
+        if !(1..=12).contains(&hour12) {
+            return None;
+        }
+        let minute: u32 = cap.get(4).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let pm = cap[5].eq_ignore_ascii_case("pm");
+        let hour24 = match (hour12, pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, true) => h + 12,
+            (h, false) => h,
+        };
+        let time = NaiveTime::from_hms_opt(hour24, minute, 0)?;
+        let now_local = Local::now();
+        let mut year = now_local.year();
+        let make = |y: i32| {
+            let date = NaiveDate::from_ymd_opt(y, month, day)?;
+            Local.from_local_datetime(&date.and_time(time)).earliest()
+        };
+        let dt = match make(year) {
+            Some(dt) if dt + chrono::Duration::hours(1) >= now_local => dt,
+            _ => {
+                year += 1;
+                make(year)?
+            }
+        };
+        return Some(dt.to_utc());
     }
     None
 }
@@ -561,7 +618,17 @@ fn agy_hits<'a>(limits: &'a [Limit], models: &[&str], threshold: f64) -> Vec<&'a
             continue;
         }
         let hit: Vec<&Limit> = list.into_iter().filter(|l| l.used_percent >= threshold).collect();
-        if let Some(chosen) = hit.iter().rev().find(|l| !l.resets.is_empty()).or(hit.last()).copied() {
+        // Pick the exhausted bucket that ends last by timestamp regardless of JSON bucket ordering
+        // (`agy usage --json` lists `weekly` before `5h`), so a multi-day weekly limit is never
+        // shadowed by a shorter 5h bucket.
+        let chosen = hit
+            .iter()
+            .filter(|l| l.resets_at.is_some())
+            .max_by_key(|l| l.resets_at)
+            .or_else(|| hit.iter().find(|l| !l.resets.is_empty()))
+            .or(hit.first())
+            .copied();
+        if let Some(chosen) = chosen {
             hits.push(chosen);
         }
     }
@@ -604,11 +671,13 @@ mod tests {
              Current week (Fable): 43% used\n\n  64%  Run fewer sessions at once",
         );
         assert_eq!(limits.len(), 3, "{limits:?}");
-        assert_eq!(
-            limits[0],
-            Limit { window: "session".into(), used_percent: 49.0, resets: "Dec 18 at 12:50am (Europe/Berlin)".into(), resets_at: None }
-        );
+        assert_eq!(limits[0].window, "session");
+        assert_eq!(limits[0].used_percent, 49.0);
+        assert_eq!(limits[0].resets, "Dec 18 at 12:50am (Europe/Berlin)");
+        assert!(limits[0].resets_at.is_some(), "claude /usage reset text should parse into a UTC timestamp");
+        assert!(limits[1].resets_at.is_some(), "hour-only claude /usage reset text (4pm) should parse");
         assert_eq!(limits[2].resets, "");
+        assert_eq!(limits[2].resets_at, None);
         assert_eq!(
             claude_blocked(&limits, &["sonnet"], 100.0).unwrap(),
             "usage limit reached (week (all models)), resets Dec 22 at 4pm (Europe/Berlin)"
@@ -749,6 +818,22 @@ mod tests {
         .to_string();
         assert!(agy_limits(&unknown_groups, &["gemini-4-neon"], 100.0).1.unwrap().contains("G, weekly"));
         assert_eq!(agy_limits("Error: unknown command", &["gemini-4-neon"], 100.0), (vec![], None));
+
+        // When BOTH weekly (6 days away) and 5h (1 hour away) are exhausted, weekly wins regardless of bucket order
+        let both_hit = json!({
+            "command": {"data": {"groups": [{
+                "name": "Claude and GPT models",
+                "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-26T12:30:00Z"},
+                    {"window": "5h", "remaining_fraction": 0.0, "reset_time": "2026-12-20T16:27:00Z"}
+                ]
+            }]}}
+        })
+        .to_string();
+        let (limits, prob) = agy_limits(&both_hit, &["claude-opus-5-5"], 100.0);
+        assert!(prob.as_deref().unwrap().contains("Claude and GPT models, weekly"), "{prob:?}");
+        let st = Status { executor: "agy".into(), path: Some("/usr/bin/agy".into()), limits, problem: prob, ..Default::default() };
+        assert_eq!(st.reset_at_for("claude-opus-5-5", 100.0), Some(DateTime::parse_from_rfc3339("2026-12-26T12:30:00Z").unwrap().to_utc()));
     }
 
     #[test]
@@ -759,9 +844,13 @@ mod tests {
         );
         assert_eq!(parse_reset_in("try again in 30s"), Some(Duration::from_secs(30)));
         assert_eq!(parse_reset_in("Resets in 500ms."), Some(Duration::from_millis(500)));
+        assert_eq!(parse_reset_in("Resets in 10000000000000000h."), None, "oversized duration returns None, never panics");
         assert_eq!(parse_reset_in("no duration here"), None);
+        assert!(parse_reset_at("in 30s").is_some());
         assert!(parse_reset_at("five_hour limit reached, resets 2026-12-20 17:26 +01:00").is_some());
         assert!(parse_reset_at("try again at Dec 10th, 2026 8:48 AM.").is_some());
+        assert!(parse_reset_at("Dec 22 at 4pm (Europe/Berlin)").is_some());
+        assert!(parse_reset_at("Dec 18 at 12:50am (Europe/Berlin)").is_some());
     }
 
     #[test]

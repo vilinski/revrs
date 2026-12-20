@@ -211,7 +211,8 @@ Until that reset time, run every new round with the same `--only`, asked or not 
 letting the limited executor fail again. When the reason gives no reset time, keep `--only` for the rest
 of this session. A later session finds the limit in the task's newest round that started the limited
 executor, not simply the last round: in that round's `findings.json`, `sources.agents[]` carries
-`degraded`, `executor` and `reason`, and an agent with `moved_from` ran under `--only` and did not start the original executor.
+`degraded`, `executor` and `reason`, and an agent with `moved_from` was rerouted by `--only` or an
+automatic preflight/mid-run quota fallback.
 Skip entries with `reused_from` when you check which executors ran.
 
 When the limited executors are the only ones the profile has, `--only` has nothing to move to and exits

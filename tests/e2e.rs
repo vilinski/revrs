@@ -1040,25 +1040,55 @@ fn on_limit_wait_waits_for_reset_respects_max_wait_and_cancels_on_sigint() {
     assert!(!b.root.join("repo/.revrs/tasks/pr-1/03/manifest.json").exists());
 
     // 4. SIGINT during preflight wait exits promptly with empty stdout and leaves the round unused
-    let child = b
+    use std::io::BufRead;
+    let mut child = b
         .command(&["--task", "pr-1", "--round", "03", "--profile", "focused", "--on-limit", "wait", "--max-wait", "2h"], &env_long_ref)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let checks = b.root.join("calls.jsonl.checks");
     let start = std::time::Instant::now();
-    while !std::fs::read_to_string(&checks).is_ok_and(|s| s.lines().count() >= 4) {
-        assert!(start.elapsed().as_secs() < 10, "agy check never ran");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut err_reader = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut err_buf = String::new();
+    loop {
+        let mut line = String::new();
+        let n = err_reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "process exited before entering wait: {err_buf}");
+        err_buf.push_str(&line);
+        if line.contains("waiting ") {
+            break;
+        }
     }
-    std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
-    let out = child.wait_with_output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert_eq!((out.status.code(), out.stdout.len()), (Some(2), 0), "{err}");
-    assert!(err.contains("interrupt") && start.elapsed().as_secs() < 10, "{err}");
+    std::io::Read::read_to_string(&mut err_reader, &mut err_buf).unwrap();
+    let status = child.wait().unwrap();
+    let mut out_buf = Vec::new();
+    std::io::Read::read_to_end(&mut child.stdout.take().unwrap(), &mut out_buf).unwrap();
+    assert_eq!((status.code(), out_buf.len()), (Some(2), 0), "{err_buf}");
+    assert!(err_buf.contains("interrupt") && start.elapsed().as_secs() < 10, "{err_buf}");
     assert!(!b.root.join("repo/.revrs/tasks/pr-1/03/manifest.json").exists());
+
+    // 5. Under --on-limit wait with two blocked runners, max reset time is checked immediately
+    // (does not sleep for the shorter reset only to fail on the longer one)
+    b.profile(
+        "---\n\
+         model: agy/claude-opus-5-5:high\n\
+         agents:\n\
+           - {name: a, lenses: [bugs], model: agy/claude-opus-5-5:high}\n\
+           - {name: b, lenses: [bugs], model: agy/gemini-4-neon:high}\n\
+         ---\n",
+    );
+    b.round("04");
+    let env_mixed =
+        b.on_path(&["agy"], &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_GEMINI_WEEK", "100"), ("FAKE_AGY_RESET_OFFSET_SECS", "2")]);
+    let env_mixed_ref: Vec<(&str, &str)> = env_mixed.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let t = std::time::Instant::now();
+    let out =
+        b.cmd(&["--task", "pr-1", "--round", "04", "--profile", "focused", "--on-limit", "wait", "--max-wait", "10s"], &env_mixed_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("exceeds --max-wait 10s"), "{err}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "must fail fast on longer weekly reset, not sleep for 2s 5h reset");
 }
 
 #[test]
