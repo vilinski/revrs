@@ -107,11 +107,14 @@ fn event(line: &str, res: &mut RunResult, sink: Sink<'_>) {
             let of = |kind: &str| {
                 blocks.iter().filter(move |b| b.get("type").and_then(Value::as_str) == Some(kind)).cloned().collect::<Vec<_>>()
             };
+            // Synthetic API error frames (such as rate-limit notices) are not real agent activity and
+            // must not open the stagger gate for follower agents.
+            let is_api_error = ev.get("is_api_error_message").and_then(Value::as_bool) == Some(true) || ev.get("error").is_some();
             // two separate questions about one turn: what the model said, and whether it is alive
             if let Some(text) =
                 of("text").iter().map(|b| flatten(b.get("text").and_then(Value::as_str).unwrap_or(""))).find(|t| !t.is_empty())
             {
-                sink(EvKind::Activity, clamp(&text));
+                sink(if is_api_error { EvKind::Info } else { EvKind::Activity }, clamp(&text));
             }
             let tool = of("tool_use").into_iter().find(|b| {
                 let name = b.get("name").and_then(Value::as_str).unwrap_or("");

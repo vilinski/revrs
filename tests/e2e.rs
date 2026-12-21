@@ -1173,3 +1173,90 @@ fn profile_models_list_falls_back_in_order() {
     assert_eq!(rep["sources"]["agents"][0]["executor"], "codex");
     assert_eq!(rep["sources"]["agents"][0]["requested_model"], "gpt-6.2-sol");
 }
+
+#[test]
+fn limit_and_guard_do_not_burn_extra_invocations() {
+    let profile = "---\n\
+         models:\n\
+           - claude/opus:high\n\
+           - agy/gemini-4-neon:high\n\
+           - codex/gpt-6.2-sol:high\n\
+         agents:\n\
+           - {name: bugs+intent, lenses: [bugs, intent]}\n\
+           - {name: conventions+quality, lenses: [conventions, quality]}\n\
+           - {name: docs+tests, lenses: [docs, tests]}\n\
+         ---\n";
+    let count_bin = |calls: &[Value], bin: &str| calls.iter().filter(|c| c["bin"] == bin).count();
+
+    // A. Preflight limit (95% >= 90% threshold) on Claude: 0 Claude model invocations, all 3 agents start on agy/gemini
+    {
+        let b = Bench::new("burn-preflight");
+        b.profile(profile);
+        b.round("01");
+        let env = b.on_path(&["claude", "agy", "codex"], &[("FAKE_CLAUDE_WEEK", "95"), ("FAKE_AGY_GEMINI_5H", "0")]);
+        let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "auto"], &env_ref);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        let calls = b.calls();
+        assert_eq!(count_bin(&calls, "claude"), 0, "preflight-limited claude must never be invoked: {calls:?}");
+        assert!(count_bin(&calls, "agy") >= 3, "all 3 agents should run on agy: {calls:?}");
+        assert_eq!(count_bin(&calls, "codex"), 0, "healthy agy must not spill into codex: {calls:?}");
+    }
+
+    // B. Mid-run 429 on leader Claude with 3 parallel agents: exactly 1 Claude call (leader only);
+    // stagger gate keeps followers from piling onto the exhausted group, so they start directly on agy/gemini
+    {
+        let b = Bench::new("burn-midrun-leader");
+        b.profile(profile);
+        b.round("01");
+        let env = b.on_path(&["claude", "agy", "codex"], &[("FAKE_CLAUDE_WEEK", "10"), ("FAKE_CLAUDE_LIMIT", "1")]);
+        let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "auto"], &env_ref);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        let calls = b.calls();
+        assert_eq!(count_bin(&calls, "claude"), 1, "only the leader may hit mid-run limited claude: {calls:?}");
+        assert!(count_bin(&calls, "agy") >= 3, "all 3 agents should finish on agy: {calls:?}");
+        assert_eq!(count_bin(&calls, "codex"), 0, "healthy agy must not spill into codex: {calls:?}");
+    }
+
+    // C. Every quota group hits mid-run 429 under --on-limit fallback: bounded calls, no retry storm, exits degraded (3)
+    {
+        let b = Bench::new("burn-all-limited");
+        b.profile(profile);
+        let (code, _, err) = b.review(
+            "01",
+            &["--no-check", "--no-dedupe", "--no-verify", "--on-limit", "fallback"],
+            &[("FAKE_CLAUDE_LIMIT", "1"), ("FAKE_AGY_LIMIT_MODEL", "all"), ("FAKE_CODEX_FAIL", "1")],
+        );
+        assert_eq!(code, 2, "{err}");
+        let calls = b.calls();
+        assert_eq!(count_bin(&calls, "claude"), 1, "only leader hits claude before exhaustion is broadcast: {calls:?}");
+        assert!(count_bin(&calls, "agy") <= 3, "at most 1 agy call per parallel agent: {calls:?}");
+        assert!(count_bin(&calls, "codex") <= 3, "at most 1 codex call per parallel agent: {calls:?}");
+    }
+
+    // D. Simulated codeburn guard / non-rate-limit hard stop: at most 1 retry (2 calls total),
+    // never burns fallback models (0 agy, 0 codex), degrades cleanly (exit 3)
+    {
+        let b = Bench::new("burn-guard-stop");
+        b.profile(
+            "---\n\
+             models:\n\
+               - claude/opus:high\n\
+               - agy/gemini-4-neon:high\n\
+               - codex/gpt-6.2-sol:high\n\
+             agents:\n\
+               - {name: bugs, lenses: [bugs]}\n\
+             ---\n",
+        );
+        let (code, _, err) =
+            b.review("01", &["--no-check", "--no-dedupe", "--no-verify", "--on-limit", "auto"], &[("FAKE_CLAUDE_GUARD", "1")]);
+        assert_eq!(code, 2, "{err}");
+        let calls = b.calls();
+        assert_eq!(count_bin(&calls, "claude"), 2, "non-rate-limit stop gets 1 initial + 1 retry only: {calls:?}");
+        assert_eq!(count_bin(&calls, "agy"), 0, "guard stop must not spill onto agy fallback: {calls:?}");
+        assert_eq!(count_bin(&calls, "codex"), 0, "guard stop must not spill onto codex fallback: {calls:?}");
+    }
+}

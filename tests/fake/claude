@@ -44,14 +44,18 @@ def rows():
     return out
 
 if os.environ.get("FAKE_CLAUDE_REPLAY"):
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../fixtures/claude-clean.jsonl")) as f:
+    with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "../fixtures/claude-clean.jsonl")) as f:
         sys.stdout.write(f.read())
     sys.exit(0)
 
 if os.environ.get("FAKE_CLAUDE_LIMIT"):
     # what claude 2.x printed when the 5-hour window ran out, recorded from a real run
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../fixtures/claude-limit.jsonl")) as f:
+    with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "../fixtures/claude-limit.jsonl")) as f:
         sys.stdout.write(f.read())
+    sys.exit(1)
+
+if os.environ.get("FAKE_CLAUDE_GUARD"):
+    print("codeburn guard: hard budget cap ($15) reached; stopping session", file=sys.stderr)
     sys.exit(1)
 
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "reading the scope"}]}})

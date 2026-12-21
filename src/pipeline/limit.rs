@@ -115,6 +115,9 @@ impl QuotaGuard {
     ) -> Recovery {
         self.prune_expired();
         let group = quota_group(current);
+        // Ignore stale or clock-skewed reset timestamps in the past; otherwise prune_expired()
+        // would immediately clear the group we just observed failing with a rate limit.
+        let reset_at = reset_at.filter(|t| *t > Utc::now());
         self.mark_exhausted(&group, reset_at);
 
         if self.policy.allow_fallback() {
@@ -227,7 +230,8 @@ impl QuotaGuard {
                 }
                 if status.problem_for(&cand.model, self.threshold).is_some() {
                     if status.is_quota_problem(&cand.model, self.threshold) {
-                        self.mark_exhausted(&cg, status.reset_at_for(&cand.model, self.threshold));
+                        let reset_at = status.reset_at_for(&cand.model, self.threshold).filter(|t| *t > Utc::now());
+                        self.mark_exhausted(&cg, reset_at);
                     }
                     continue;
                 }
