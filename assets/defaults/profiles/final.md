@@ -1,6 +1,9 @@
 ---
 description: narrow last pass before merge — two agents, and nothing below major is reported
-model: claude/opus:high
+models:
+  - claude/opus:high
+  - agy/gemini-4-neon:high
+  - codex/gpt-6.2-sol:high
 agents:
   - {name: bugs+intent, lenses: [bugs, intent, fixes]}
   - {name: adversarial, lenses: [adversarial], model: codex/gpt-6.2-sol:high}

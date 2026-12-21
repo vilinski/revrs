@@ -97,7 +97,7 @@ fixes + tests`"]
 A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
 Rate and usage limits are handled automatically by default (`--on-limit auto`, `--quota-threshold 90`,
 `--max-wait 6h`): before a round starts and mid-run across `find`, `dedupe` and `verify`, only the
-limited agents or stages move onto the next healthy runner (from `--fallback`, the profile or agent
+limited agents or stages move onto the next healthy runner (from the agent or profile
 `models:` priority list, or another healthy kept runner, avoiding `agy`'s scarce third-party bucket
 and always respecting `--only`). Completed stages are never discarded. If no healthy fallback is
 available, revrs waits until the provider's reported reset time (bounded by `--max-wait`, cancelable
@@ -235,7 +235,6 @@ finding `new` or `recurring`.
 | `--on-limit` | `auto` | what to do on preflight or mid-run quota limits: `auto` (fallback first, then wait for reset), `fallback`, `wait`, or `fail` |
 | `--quota-threshold` | `90` | preflight quota threshold in percent (`1`–`100`); block or fall back once a window reaches this used share (`100` blocks only when full) |
 | `--max-wait` | `6h` | cap on total time spent waiting for quota resets under `--on-limit auto\|wait` (`0` disables waiting; protects against multi-day weekly resets) |
-| `--fallback` | | comma-separated fallback runners (`<executor>[/<model>][:<effort>]`), tried in order before the profile's own runners |
 | `--format` | `json` | `json` full report; `compact` one line carrying what a fixer acts on; `markdown` for a person |
 | `--fail-on` | `minor` | lowest severity that makes the exit code `1` |
 | `--min-confidence` | `0` | drop findings below this confidence |
@@ -331,7 +330,7 @@ showing how many agents and stages will draw from each quota group and their cur
   the cause and any working `--only`.
 - **Quota or rate limit (preflight or mid-run)**:
   - `on-limit = auto` *(default)*: moves only the limited agents or stages onto the next healthy
-    fallback runner (from `--fallback`, agent/profile `models:`, or another healthy kept runner,
+    fallback runner (from agent/profile `models:`, or another healthy kept runner,
     strictly respecting `--only`). If no healthy fallback remains, waits until the provider's exact
     reset time — provided it fits within `--max-wait` (default `6h`, which covers 5-hour windows
     without hanging on multi-day weekly resets; if a provider omits a parseable reset timestamp,

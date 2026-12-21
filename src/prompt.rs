@@ -200,20 +200,16 @@ pub struct Profile {
 
 impl Profile {
     /// Ordered, deduplicated fallback candidates satisfying `allowed`:
-    /// 1. explicit CLI/config `fallback` list,
-    /// 2. profile `models:` fallbacks (`models[1..]`),
-    /// 3. profile runners outside scarce third-party `agy` quota groups,
-    /// 4. any remaining profile runners.
-    pub fn fallback_candidates(&self, extra_fallbacks: &[Runner], allowed: impl Fn(&Runner) -> bool) -> Vec<Runner> {
+    /// 1. profile `models:` fallbacks (`models[1..]`),
+    /// 2. profile runners outside scarce third-party `agy` quota groups,
+    /// 3. any remaining profile runners.
+    pub fn fallback_candidates(&self, allowed: impl Fn(&Runner) -> bool) -> Vec<Runner> {
         let mut out: Vec<Runner> = Vec::new();
         let mut push = |r: &Runner| {
             if !r.executor.is_empty() && allowed(r) && !out.contains(r) {
                 out.push(r.clone());
             }
         };
-        for r in extra_fallbacks {
-            push(r);
-        }
         for r in &self.fallbacks {
             push(r);
         }
@@ -230,11 +226,6 @@ impl Profile {
 
     /// This profile with every runner on an executor outside `only` moved to a safe kept runner.
     pub fn only(&self, only: &[String]) -> Result<(Profile, Vec<String>), String> {
-        self.only_with(only, &[])
-    }
-
-    /// Like [`Profile::only`], also considering explicit fallback runners (e.g. from `--fallback` or config).
-    pub fn only_with(&self, only: &[String], fallbacks: &[Runner]) -> Result<(Profile, Vec<String>), String> {
         if only.is_empty() {
             return Ok((self.clone(), vec![]));
         }
@@ -242,20 +233,18 @@ impl Profile {
             return Err(format!("--only: unknown executor {e:?}, want one of {EXECUTORS:?}"));
         }
         let kept = |r: &Runner| only.contains(&r.executor);
-        self.reroute("skipped by --only", kept, fallbacks)
+        self.reroute("skipped by --only", kept)
             .map_err(|_| format!("--only {}: profile {} runs nothing on it to move the rest to", only.join(","), self.name))
     }
 
     /// Moves every runner for which `keep` returns false onto the safest candidate for which `keep`
     /// returns true. Precedence for moved agents is:
-    /// 1. explicit CLI/config `fallbacks`,
-    /// 2. per-agent `models:` fallbacks,
-    /// 3. profile `models:` fallbacks and remaining profile runners.
+    /// 1. per-agent `models:` fallbacks,
+    /// 2. profile `models:` fallbacks and remaining profile runners.
     ///
     /// Preserves agent names, lenses, and existing `moved_from` provenance.
-    pub fn reroute(&self, reason: &str, keep: impl Fn(&Runner) -> bool, fallbacks: &[Runner]) -> Result<(Profile, Vec<String>), String> {
-        let cli_target = fallbacks.iter().find(|r| !r.executor.is_empty() && keep(r)).cloned();
-        let default_target = cli_target.clone().or_else(|| self.fallback_candidates(&[], &keep).into_iter().next());
+    pub fn reroute(&self, reason: &str, keep: impl Fn(&Runner) -> bool) -> Result<(Profile, Vec<String>), String> {
+        let default_target = self.fallback_candidates(&keep).into_iter().next();
         let need_default = !keep(&self.runner) || self.stages.values().any(|r| !keep(r));
         if need_default && default_target.is_none() {
             return Err(format!("profile {}: no healthy fallback runner available", self.name));
@@ -280,9 +269,11 @@ impl Profile {
         }
         for a in &mut p.agents {
             if !keep(&a.runner) {
-                let target = cli_target
-                    .clone()
-                    .or_else(|| a.fallbacks.iter().find(|r| keep(r)).cloned())
+                let target = a
+                    .fallbacks
+                    .iter()
+                    .find(|r| keep(r))
+                    .cloned()
                     .or_else(|| default_target.clone())
                     .ok_or_else(|| format!("profile {}: no healthy fallback runner available for agent {}", self.name, a.name))?;
                 if a.moved_from.is_empty() {
@@ -747,7 +738,13 @@ mod tests {
         assert_eq!((lens_agent.runner.executor.as_str(), lens_agent.moved_from.as_str()), ("codex", "claude/opus:high"));
         let (_, stage_notes) = set.profile("final").unwrap().only(&["codex".into()]).unwrap();
         assert_eq!(stage_notes.len(), 2, "{stage_notes:?}");
-        assert!(only("comprehensive", &["agy"]).is_err(), "nothing in it runs on agy");
+        assert!(only("comprehensive", &["opencode"]).is_err(), "nothing in it runs on opencode");
+        assert!(
+            set.roster(&only("comprehensive", &["agy"]).unwrap(), &[])
+                .unwrap()
+                .iter()
+                .all(|a| a.runner.to_string() == "agy/gemini-4-neon:high")
+        );
         assert!(only("comprehensive", &["nope"]).is_err());
         assert_eq!(set.roster(&only("final", &["claude", "codex"]).unwrap(), &[]).unwrap()[1].runner.executor, "codex");
         // a stage written half-filled resolves against the authored profile runner, kept or moved
@@ -871,18 +868,12 @@ agents:
         assert_eq!(moved_fb.agents[1].runner.to_string(), "agy/gemini-4-flash:low");
         // Profile `models:` fallback is used for stages and agents without their own
         let (rerouted_models, _) =
-            p_models.reroute("quota limited", |r| r.executor != "agy" || !crate::check::is_agy_third_party(r), &[]).unwrap();
+            p_models.reroute("quota limited", |r| r.executor != "agy" || !crate::check::is_agy_third_party(r)).unwrap();
         assert_eq!(rerouted_models.runner.to_string(), "agy/gemini-4-neon:medium");
         assert_eq!(rerouted_models.agents[0].runner.to_string(), "agy/gemini-4-neon:medium");
 
         // Reject defining both `model` and `models` on the same profile or agent
         assert!(parse_profile("bad", "model: claude\nmodels: [codex]\nagents: []\n", String::new()).unwrap_err().contains("keep one"));
-
-        // CLI/config fallback overrides both profile and per-agent `models:` fallbacks when allowed,
-        // and skips executors outside --only
-        let cli_fbs = vec![Runner::parse("codex/gpt-6.2-sol:low").unwrap(), Runner::parse("agy/gemini-4-pro:low").unwrap()];
-        let (moved_cli, _) = p_models.only_with(&["agy".into()], &cli_fbs).unwrap();
-        assert_eq!(moved_cli.agents[1].runner.to_string(), "agy/gemini-4-pro:low", "CLI --fallback beats per-agent models:");
 
         // When only third-party agy runners exist, --only agy still falls back to them
         let claude_only =
@@ -892,7 +883,7 @@ agents:
         assert_eq!(moved_co.agents[1].runner.to_string(), "agy/claude-opus-5-6:high");
 
         // Quota-aware reroute moves only exhausted runners (agy/claude-gpt) while keeping healthy runners untouched
-        let (rerouted, stage_notes) = p.reroute("quota limited", |r| !crate::check::is_agy_third_party(r), &[]).unwrap();
+        let (rerouted, stage_notes) = p.reroute("quota limited", |r| !crate::check::is_agy_third_party(r)).unwrap();
         assert_eq!(rerouted.runner.to_string(), "agy/gemini-4-neon:high");
         assert_eq!(rerouted.agents[0].runner.to_string(), "agy/gemini-4-neon:high");
         assert_eq!(rerouted.agents[0].moved_from, "agy/claude-opus-5-6:high");

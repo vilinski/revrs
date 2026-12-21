@@ -1,6 +1,9 @@
 ---
 description: two agents at xhigh, codex gpt-6.2-astra and claude opus, each carrying every code lens — for a plan, or a change nobody wants to get wrong
-model: claude/opus:xhigh
+models:
+  - claude/opus:xhigh
+  - agy/gemini-4-neon:high
+  - codex/gpt-6.2-astra:xhigh
 agents:
   - {name: astra, lenses: [bugs, intent, conventions, quality, docs, tests, comments, adversarial, security], model: codex/gpt-6.2-astra:xhigh}
   - {name: opus, lenses: [bugs, intent, conventions, quality, docs, tests, comments, adversarial, security]}

@@ -1,6 +1,9 @@
 ---
 description: every code lens across three claude agents plus an adversarial and security codex peer
-model: claude/opus:high
+models:
+  - claude/opus:high
+  - agy/gemini-4-neon:high
+  - codex/gpt-6.2-sol:high
 agents:
   - {name: bugs+intent,    lenses: [bugs, intent]}
   - {name: conventions+quality, lenses: [conventions, quality]}

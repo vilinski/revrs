@@ -941,8 +941,18 @@ fn only_agy_moves_codex_peer_to_gemini_not_third_party_claude() {
     assert_eq!(peer["moved_from"], "codex/gpt-6.2-sol:high");
     assert!(err.contains("agent peer: codex/gpt-6.2-sol:high skipped by --only, runs on agy/gemini-4-neon:high"), "{err}");
 
-    // Explicit --fallback overrides the chosen fallback runner
-    let (code, rep, err) = b.review("02", &["--only", "agy", "--fallback", "agy/gemini-4-flash:medium"], &[]);
+    // Per-agent `models:` fallback list overrides the profile fallback order
+    b.profile(
+        "---\n\
+         models:\n\
+           - agy/claude-opus-5-6:high\n\
+           - agy/gemini-4-neon:high\n\
+         agents:\n\
+           - {name: bugs, lenses: [bugs]}\n\
+           - {name: peer, lenses: [adversarial], models: [codex/gpt-6.2-sol:high, agy/gemini-4-flash:medium]}\n\
+         ---\n",
+    );
+    let (code, rep, err) = b.review("02", &["--only", "agy"], &[]);
     assert_eq!(code, 1, "{err}");
     let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "peer").unwrap();
     assert_eq!(peer["requested_model"], "gemini-4-flash");

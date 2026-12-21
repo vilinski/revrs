@@ -54,7 +54,6 @@ pub struct QuotaGuard {
     policy: OnLimit,
     max_wait: Duration,
     threshold: f64,
-    cli_fallbacks: Vec<Runner>,
     profile_candidates: Vec<Runner>,
     allowed_executors: Vec<String>,
     no_check: bool,
@@ -70,7 +69,6 @@ impl QuotaGuard {
         max_wait: Duration,
         preflight_wait: Duration,
         threshold: f64,
-        cli_fallbacks: Vec<Runner>,
         profile_candidates: Vec<Runner>,
         allowed_executors: Vec<String>,
         no_check: bool,
@@ -81,7 +79,6 @@ impl QuotaGuard {
             policy,
             max_wait,
             threshold,
-            cli_fallbacks,
             profile_candidates,
             allowed_executors,
             no_check,
@@ -203,9 +200,9 @@ impl QuotaGuard {
         self.allowed_executors.is_empty() || self.allowed_executors.contains(&cand.executor)
     }
 
-    /// Candidate order: CLI/config `--fallback` > per-agent `models:` (`extra_candidates`) > profile candidates.
+    /// Candidate order: per-agent `models:` (`extra_candidates`) > profile candidates.
     fn ordered_candidates<'a>(&'a self, extra_candidates: &'a [Runner]) -> impl Iterator<Item = &'a Runner> {
-        self.cli_fallbacks.iter().chain(extra_candidates.iter()).chain(self.profile_candidates.iter())
+        extra_candidates.iter().chain(self.profile_candidates.iter())
     }
 
     fn pick_healthy(&self, extra_candidates: &[Runner], excluded_groups: &[String], cancel: &Cancel) -> Option<Runner> {
@@ -367,7 +364,6 @@ mod tests {
             Duration::from_secs(60),
             Duration::ZERO,
             100.0,
-            vec![],
             vec![r("agy/gemini-4-neon:high")],
             vec![],
             true,
@@ -384,7 +380,6 @@ mod tests {
             Duration::from_secs(60),
             Duration::ZERO,
             100.0,
-            vec![r("claude/opus:high")],
             vec![r("agy/gemini-4-neon:high"), r("codex/gpt-6.2-sol:high")],
             vec![],
             true,
@@ -394,17 +389,17 @@ mod tests {
         let cancel = Cancel::new();
         let claude_agy = r("agy/claude-opus-5-6:high");
         assert_eq!(g.resolve_initial(&claude_agy, &[], &cancel), None);
-        // CLI fallback beats per-agent extra_candidates
+        // Per-agent extra_candidates beat profile candidates
         assert_eq!(
-            g.on_rate_limit(&claude_agy, &[r("codex/gpt-6.2-sol:high")], None, &[], 0, &cancel),
+            g.on_rate_limit(&claude_agy, &[r("claude/opus:high")], None, &[], 0, &cancel),
             Recovery::Fallback(r("claude/opus:high"))
         );
-        // Subsequent agents on agy/claude-gpt skip straight to CLI fallback
-        assert_eq!(g.resolve_initial(&claude_agy, &[], &cancel), Some(r("claude/opus:high")));
-        // Once claude is also tried, per-agent extra_candidates beat profile candidates
+        // Subsequent agents on agy/claude-gpt without per-agent candidates skip straight to profile fallback
+        assert_eq!(g.resolve_initial(&claude_agy, &[], &cancel), Some(r("agy/gemini-4-neon:high")));
+        // Once claude is also tried, profile candidates are used in order
         assert_eq!(
-            g.on_rate_limit(&r("claude/opus:high"), &[r("codex/gpt-6.2-sol:high")], None, &["agy/claude-gpt".into()], 0, &cancel),
-            Recovery::Fallback(r("codex/gpt-6.2-sol:high"))
+            g.on_rate_limit(&r("claude/opus:high"), &[], None, &["agy/claude-gpt".into()], 0, &cancel),
+            Recovery::Fallback(r("agy/gemini-4-neon:high"))
         );
     }
 
@@ -415,7 +410,6 @@ mod tests {
             Duration::from_secs(60),
             Duration::ZERO,
             100.0,
-            vec![],
             vec![r("agy/gemini-4-neon:high")],
             vec![],
             true,
@@ -442,7 +436,6 @@ mod tests {
             Duration::from_secs(120),
             Duration::ZERO,
             100.0,
-            vec![],
             vec![r("agy/gemini-4-neon:high")],
             vec![],
             true,
@@ -466,18 +459,8 @@ mod tests {
             other => panic!("expected Wait, got {other:?}"),
         }
         // Exceeding max-wait gives up with an explanation
-        let tight = QuotaGuard::new(
-            OnLimit::Wait,
-            Duration::from_secs(5),
-            Duration::ZERO,
-            100.0,
-            vec![],
-            vec![],
-            vec![],
-            true,
-            PathBuf::new(),
-            false,
-        );
+        let tight =
+            QuotaGuard::new(OnLimit::Wait, Duration::from_secs(5), Duration::ZERO, 100.0, vec![], vec![], true, PathBuf::new(), false);
         match tight.on_rate_limit(&r("agy/claude-opus-5-6:high"), &[], Some(later), &[], 0, &cancel) {
             Recovery::GiveUp(Some(msg)) => assert!(msg.contains("exceeds --max-wait"), "{msg}"),
             other => panic!("expected GiveUp with reason, got {other:?}"),
@@ -488,7 +471,6 @@ mod tests {
             Duration::from_secs(120),
             Duration::ZERO,
             100.0,
-            vec![],
             vec![r("agy/gemini-4-neon:high")],
             vec![],
             true,
@@ -509,18 +491,7 @@ mod tests {
     fn wait_cancels_immediately_on_signal() {
         let cancel = Cancel::new();
         cancel.cancel();
-        let g = QuotaGuard::new(
-            OnLimit::Wait,
-            Duration::from_secs(60),
-            Duration::ZERO,
-            100.0,
-            vec![],
-            vec![],
-            vec![],
-            true,
-            PathBuf::new(),
-            false,
-        );
+        let g = QuotaGuard::new(OnLimit::Wait, Duration::from_secs(60), Duration::ZERO, 100.0, vec![], vec![], true, PathBuf::new(), false);
         let start = Instant::now();
         assert!(!g.wait(Duration::from_secs(30), &cancel, |_| {}));
         assert!(start.elapsed() < Duration::from_secs(1));

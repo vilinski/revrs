@@ -125,9 +125,6 @@ pub struct Cli {
     /// progress on stderr: auto | full | brief (auto is brief unless stderr is a terminal); full also asks agents to narrate
     #[arg(long, global = true)]
     pub progress: Option<String>,
-    /// explicit fallback runner(s), comma-separated (<executor>[/<model>][:<effort>]), tried in order when --only or quota limits move agents or stages
-    #[arg(long, global = true)]
-    pub fallback: Option<String>,
     /// what to do when a quota or rate limit is hit: fail | fallback | wait | auto
     #[arg(long, global = true)]
     pub on_limit: Option<String>,
@@ -170,7 +167,7 @@ pub enum Cmd {
 
 /// Every INI-backed knob: its name, built-in value and accepted vocabulary (empty accepts anything the
 /// type parses). One table, so the flag set, the config file and `revrs config` cannot disagree.
-const KNOBS: [(&str, &str, &[&str]); 15] = [
+const KNOBS: [(&str, &str, &[&str]); 14] = [
     ("idle-timeout", "2m", &[]),
     ("hard-timeout", "20m", &[]),
     ("max-parallel", "6", &[]),
@@ -182,7 +179,6 @@ const KNOBS: [(&str, &str, &[&str]); 15] = [
     ("fail-on", "minor", &["minor", "major", "critical"]),
     ("verify-floor", "none", &["none", "major", "critical"]),
     ("progress", "auto", &["auto", "full", "brief"]),
-    ("fallback", "", &[]),
     ("on-limit", "auto", &["fail", "fallback", "wait", "auto"]),
     ("max-wait", "6h", &[]),
     ("quota-threshold", "90", &[]),
@@ -197,8 +193,6 @@ pub struct Knobs {
     pub hard_timeout: Duration,
     pub max_parallel: usize,
     pub verify_groups: usize,
-    /// explicit fallback runners when `--only` or quota limits move agents or stages
-    pub fallbacks: Vec<crate::prompt::Runner>,
     pub on_limit: OnLimit,
     pub max_wait: Duration,
     pub quota_threshold: f64,
@@ -236,7 +230,7 @@ impl Knobs {
         // one directory loaded as two layers would make the layer origins wrong
         let project_dir = (project.is_dir() && !same(&project, &user_dir)).then_some(project);
 
-        let flags: [(&str, &Option<String>); 15] = [
+        let flags: [(&str, &Option<String>); 14] = [
             ("idle-timeout", &cli.idle_timeout),
             ("hard-timeout", &cli.hard_timeout),
             ("max-parallel", &cli.max_parallel),
@@ -248,7 +242,6 @@ impl Knobs {
             ("fail-on", &cli.fail_on),
             ("verify-floor", &cli.verify_floor),
             ("progress", &cli.progress),
-            ("fallback", &cli.fallback),
             ("on-limit", &cli.on_limit),
             ("max-wait", &cli.max_wait),
             ("quota-threshold", &cli.quota_threshold),
@@ -300,13 +293,6 @@ impl Knobs {
         let num = |name: &str| {
             values[name].trim().parse::<usize>().map_err(|_| format!("--{name}: {:?} is not a non-negative number", values[name]))
         };
-        let mut fallbacks = Vec::new();
-        for raw in values["fallback"].split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let run = crate::prompt::Runner::parse(raw).map_err(|e| format!("--fallback: {e}"))?;
-            if !run.executor.is_empty() {
-                fallbacks.push(run);
-            }
-        }
         let quota_threshold: f64 = values["quota-threshold"]
             .trim()
             .parse::<f64>()
@@ -318,7 +304,6 @@ impl Knobs {
             hard_timeout: dur("hard-timeout")?,
             max_parallel: num("max-parallel")?,
             verify_groups: num("verify-groups")?,
-            fallbacks,
             on_limit: OnLimit::parse(&values["on-limit"])?,
             max_wait: dur("max-wait")?,
             quota_threshold,

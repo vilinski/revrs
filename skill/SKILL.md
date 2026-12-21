@@ -23,7 +23,7 @@ command on the branch or pull request of someone else:
   what you review.
 - Do not run the tests, the build or any script of the change until the user agrees, in any section of this skill.
 - Do not let `agy` run: revrs cannot keep it from loading the settings of the checkout. `revrs config` shows the
-  executors of a profile, its `models:` fallbacks and its stages. If `agy` is one of them (or in user `fallback`),
+  executors of a profile, its `models:` fallbacks and its stages. If `agy` is one of them,
   pass `--only` with the other executors — `--only` also prevents automatic quota fallbacks from choosing `agy`.
   If only `agy` is left, stop and tell the user.
 
@@ -155,7 +155,7 @@ echo "exit=$?"
 revrs first checks that each CLI it needs is installed, signed in and below `--quota-threshold` (default `90%`; `agy`
 checks `gemini-*` and `claude-*`/`gpt-*` quota groups separately). By default (`on-limit = auto`, `max-wait = 6h`),
 quota limits are recovered automatically: limited agents and stages move to the next healthy fallback runner (from
-`--fallback`, agent/profile `models:`, or another healthy runner allowed by `--only`) or wait for the provider's exact
+agent/profile `models:`, or another healthy runner allowed by `--only`) or wait for the provider's exact
 reset time up to `--max-wait`, without losing completed stages. Pass `--on-limit fail` when you want a quota limit to
 stop or degrade immediately for manual handling.
 

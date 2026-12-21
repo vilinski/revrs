@@ -144,7 +144,7 @@ fn works<'a>(runner: &Runner, said: impl IntoIterator<Item = &'a check::Status>,
 /// `revrs check`: what the check before a review finds, without the review.
 fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
-    let (profile, _) = authored.only_with(&list(&cli.only), &knobs.fallbacks)?;
+    let (profile, _) = authored.only(&list(&cli.only))?;
     let roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let starts = runners(cli, set, &profile, &roster, |_| false)?;
     let cancel = interruptible()?;
@@ -153,7 +153,7 @@ fn check_only(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let ask = |runners: &[Runner]| check::executors(runners, &workdir, cli.preserve_api_key, threshold, &cancel);
     let checked = ask(&starts);
     let would_run = |only: &[String]| {
-        let (moved, _) = authored.only_with(only, &knobs.fallbacks).ok()?;
+        let (moved, _) = authored.only(only).ok()?;
         let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
         runners(cli, set, &moved, &roster, |_| false).ok()
     };
@@ -182,7 +182,7 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let rc = cli::resolve_context(cli, tasks_dir)?;
     let authored = set.profile(knobs.get("profile")).map_err(|e| format!("resolve profile: {e}"))?;
     let only_filter = list(&cli.only);
-    let (mut profile, mut stage_moves) = authored.only_with(&only_filter, &knobs.fallbacks)?;
+    let (mut profile, mut stage_moves) = authored.only(&only_filter)?;
     let mut roster = set.roster(&profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
     let watched = std::io::stderr().is_terminal();
     // Full progress also asks the model to narrate its work.
@@ -199,30 +199,17 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     let cancel = interruptible()?;
     let threshold = knobs.quota_threshold;
     let allowed_exec = |r: &Runner| only_filter.is_empty() || only_filter.contains(&r.executor);
-    let cli_fallbacks: Vec<Runner> = knobs.fallbacks.iter().filter(|r| allowed_exec(r)).cloned().collect();
-    let profile_candidates = authored.fallback_candidates(&[], allowed_exec);
-    let all_candidates = authored.fallback_candidates(&cli_fallbacks, allowed_exec);
+    let profile_candidates = authored.fallback_candidates(allowed_exec);
     // checked before the round is claimed, so the same round can start once the cause is gone
     let mut preflight_statuses: Vec<check::Status> = Vec::new();
     let mut preflight_wait = std::time::Duration::ZERO;
     if !cli.no_check {
         // a round that cannot be claimed says so itself: the message below calls the round unused
         archive::free(&rc.task_dir.join(&round))?;
-        let out = preflight(
-            cli,
-            knobs,
-            set,
-            authored,
-            profile,
-            roster,
-            &cli_fallbacks,
-            &all_candidates,
-            &rc.workdir,
-            &round,
-            threshold,
-            &cancel,
-            |name| cached(name).is_some(),
-        )?;
+        let out =
+            preflight(cli, knobs, set, authored, profile, roster, &profile_candidates, &rc.workdir, &round, threshold, &cancel, |name| {
+                cached(name).is_some()
+            })?;
         profile = out.profile;
         roster = out.roster;
         stage_moves.extend(out.stage_moves);
@@ -292,7 +279,6 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
         max_wait: knobs.max_wait,
         preflight_wait,
         quota_threshold: threshold,
-        cli_fallbacks,
         fallback_candidates: profile_candidates,
         allowed_executors: only_filter,
         narrate,
@@ -371,7 +357,6 @@ fn preflight(
     authored: &Profile,
     profile: Profile,
     roster: Vec<AgentSpec>,
-    cli_fallbacks: &[Runner],
     all_candidates: &[Runner],
     workdir: &Path,
     round: &str,
@@ -408,7 +393,7 @@ fn preflight(
 
         if knobs.on_limit == cli::OnLimit::Fail || !all_quota {
             let would_run = |only: &[String]| {
-                let (moved, _) = authored.only_with(only, &knobs.fallbacks).ok()?;
+                let (moved, _) = authored.only(only).ok()?;
                 let roster = set.roster(&moved, &list(&cli.lenses)).ok()?;
                 runners(cli, set, &moved, &roster, &reused).ok()
             };
@@ -437,7 +422,7 @@ fn preflight(
             let is_healthy = |r: &Runner| {
                 statuses.iter().find(|s| s.executor == r.executor).is_some_and(|s| s.problem_for(&r.model, threshold).is_none())
             };
-            if let Ok((moved_profile, extra_stage_moves)) = profile.reroute("quota limited", is_healthy, cli_fallbacks) {
+            if let Ok((moved_profile, extra_stage_moves)) = profile.reroute("quota limited", is_healthy) {
                 let moved_roster = set.roster(&moved_profile, &list(&cli.lenses)).map_err(|e| format!("resolve roster: {e}"))?;
                 return Ok(PreflightOutcome {
                     profile: moved_profile,
