@@ -46,7 +46,7 @@ and opens the next round to compare `new`, `recurring` and `gone` findings.
   "confidence": 92,
   "sources": ["bugs+intent", "adversarial-agy"],
   "lenses": ["bugs", "adversarial"],
-  "anchor": "exact",
+  "anchor": "ok",
   "verdict": "confirmed",
   "status": "new",
   "title": "conflict.resolve fingerprint omits conflict-marker-size",
@@ -91,18 +91,16 @@ fixes + tests`"]
 2. **dedupe** — findings from different agents that share a root cause are grouped. The model
    returns groups of ids; text, location, severity and the cross-source confidence boost are derived
    from the grouped findings. The stage runs a model only when two agents reported in the same file.
-3. **verify** — one agent per directory checks each finding against the code and returns a verdict:
-   confirmed, refined, rejected, immaterial or pre-existing.
+3. **verify** — one agent per directory group (capped by `--verify-groups`) checks each finding
+   against the code and returns a verdict: `confirmed`, `refined`, `rejected`, `immaterial`, or
+   `pre_existing`.
+4. **compare** — after every model finishes, findings are fingerprinted and compared against the
+   previous round to mark each as `new` or `recurring` and list `gone` findings.
 
 A stalled or crashed agent is killed, retried once, then marked degraded while the run continues.
 Rate and usage limits are handled automatically by default (`--on-limit auto`, `--quota-threshold 90`,
-`--max-wait 6h`): before a round starts and mid-run across `find`, `dedupe` and `verify`, only the
-limited agents or stages move onto the next healthy runner (from the agent or profile
-`models:` priority list, or another healthy kept runner, avoiding `agy`'s scarce third-party bucket
-and always respecting `--only`). Completed stages are never discarded. If no healthy fallback is
-available, revrs waits until the provider's reported reset time (bounded by `--max-wait`, cancelable
-with Ctrl-C) and continues. Pass `--on-limit fail` to stop or degrade immediately and handle limits
-manually with `--only` or `--reuse-find`. Every moved agent keeps its lenses and carries `moved_from`.
+`--max-wait 6h`): limited agents or stages move onto the next healthy runner or wait for the reset
+time without discarding completed stages (see [Quota checks, fallbacks and waiting](#quota-checks-fallbacks-and-waiting)).
 Nothing an agent reported is dropped after find: what dedupe does not group is kept as it is, and
 what a verifier does not judge is reported `unverified`. Fixing is the caller's part: revrs reads and
 reports, and never changes the tree. Its agents are held to reading as far as each CLI allows: codex
@@ -184,7 +182,7 @@ claude plugin update \
 codex plugin marketplace upgrade
 ```
 
-The [skills CLI](https://github.com/vercel-labs/skills) installs the skill for both agents with one command.
+The [skills CLI](https://github.com/vercel-labs/skills) installs the skill for Claude Code and Codex with one command.
 Use one method on one computer: two methods give two copies of the skill.
 
 ```
@@ -229,42 +227,53 @@ finding `new` or `recurring`.
 
 | flag | default | |
 |---|---|---|
+| `--task`, `--round` | | task name and round name holding the review context (required for a review; also used by `new`, `stats`, `cleanup`) |
 | `--profile` | `comprehensive` | the roster to run; `revrs config` lists them |
 | `--lenses` | | one agent carrying the named lenses, instead of the profile's roster |
 | `--only` | | executors the run may start, e.g. `claude` or `claude,agy`; the rest move onto them (avoiding scarce third-party `agy` models when another kept runner exists), or the run fails with `2` when nothing matches |
+| `--review-key` | | path to a caller-generated revision and input inventory for a replayable round |
+| `--reuse-find` | | reuse successful finders from a prior quota-limited round of this task (requires `--review-key`, `--only`, and enabled dedupe/verify) |
 | `--on-limit` | `auto` | what to do on preflight or mid-run quota limits: `auto` (fallback first, then wait for reset), `fallback`, `wait`, or `fail` |
 | `--quota-threshold` | `90` | preflight quota threshold in percent (`1`–`100`); block or fall back once a window reaches this used share (`100` blocks only when full) |
 | `--max-wait` | `6h` | cap on total time spent waiting for quota resets under `--on-limit auto\|wait` (`0` disables waiting; protects against multi-day weekly resets) |
 | `--format` | `json` | `json` full report; `compact` one line carrying what a fixer acts on; `markdown` for a person |
-| `--fail-on` | `minor` | lowest severity that makes the exit code `1` |
+| `--fail-on` | `minor` | lowest severity that makes the exit code `1`: `minor`, `major`, `critical` |
 | `--min-confidence` | `0` | drop findings below this confidence |
-| `--verify-floor` | `none` | findings below this severity skip verification and are reported `unverified` |
+| `--verify-floor` | `none` | findings below this severity skip verification and are reported `unverified`: `none`, `major`, `critical` |
 | `--no-dedupe`, `--no-verify` | off | skip a stage |
 | `--no-check` | off | start although a CLI is missing, signed out or at its usage limit, for example when extra usage pays |
+| `--preserve-anthropic-api-key` | off | pass `ANTHROPIC_API_KEY` to model CLIs instead of scrubbing it from their environment |
 | `--progress` | `auto` | `full` or `brief` stderr log; `auto` is brief unless stderr is a terminal. `full` also asks agents to narrate |
-| `--idle-timeout`, `--hard-timeout` | `2m`, `20m` | per-attempt watchdogs |
+| `--idle-timeout`, `--hard-timeout` | `2m`, `20m` | per-attempt watchdogs (while `--idle-timeout` is left at default, `agy` and `opencode` get `5m`) |
 | `--max-parallel`, `--verify-groups` | `6`, `6` | how many agents run at once, and how many verifiers a round may start |
-| `--codex-sandbox` | `read-only` | the sandbox codex agents run under |
-| `--workdir`, `--tasks-dir`, `--config-dir` | | where agents run, where rounds live, where user config lives |
+| `--codex-sandbox` | `read-only` | the sandbox codex agents run under: `read-only`, `workspace-write`, `danger-full-access` |
+| `--workdir` | current dir | directory the review subprocesses run in |
+| `--tasks-dir` | `./.revrs/tasks` | root directory holding task directories |
+| `--config-dir` | `~/.config/revrs` | directory holding user config and prompt overrides |
 
 | profile | roster |
 |---|---|
-| `comprehensive` | `bugs+intent`, `conventions+quality`, `docs+tests` on one model, plus an `adversarial`+`security` peer on another |
+| `comprehensive` | `bugs+intent`, `conventions+quality`, `docs+tests` (`docs`, `tests`, `comments`) on one model, plus an `adversarial`+`security` peer on another |
 | `comprehensive-plus` | the same with a second adversarial peer on a third model |
 | `focused` | one `bugs` agent plus the adversarial peer, for a small change |
-| `final` | `bugs+intent+fixes` plus the peer, reporting major and above — for a round of fixes |
+| `final` | `bugs+intent` (`bugs`, `intent`, `fixes`) plus the adversarial peer, reporting major and above — for a round of fixes |
 | `grill-me` | two lens pairs, each on two models, every agent adversarial |
-| `expert` | two models at the highest effort, each carrying every lens — also reads a plan or a design |
+| `expert` | two models at `xhigh` effort, each carrying every code lens — also reads a plan or a design |
 
 To run any profile on a single CLI, add `--only claude` or `--only codex`: the profile keeps its shape and lenses.
 
 Lenses: `bugs`, `intent`, `conventions`, `quality`, `docs`, `tests`, `comments`, `adversarial`,
 `security`, `fixes`.
 
-Subcommands print JSON and start no review: `config` (everything that resolved — knobs, profiles,
-lenses, tasks), `check`, `new`, `init`, `stats`, `cleanup`.
+Subcommands that print JSON and start no review: `config` (everything that resolved — knobs,
+profiles, lenses, stages, vocabulary, tasks), `check`, `new`, `init`, `stats`, `cleanup`.
+`offline --image <id>` runs a local offline reviewer in Docker on a patch from stdin (see
+[Run a local reviewer without network access](#run-a-local-reviewer-without-network-access)).
 
-Knobs layer as flag, then `./.revrs/config`, then `~/.config/revrs/config`.
+Runtime knobs layer as flag, then `./.revrs/config`, then `~/.config/revrs/config`, then built-in
+default. `revrs config` (and the template written by `revrs init`) lists the INI-backed knobs;
+per-invocation flags such as `--task`, `--round`, `--only`, `--lenses`, `--min-confidence` and
+`--no-*` are CLI-only.
 
 ## Profiles, lenses and models
 
@@ -277,10 +286,10 @@ Everything that shapes a review is a markdown file, resolved per file across `./
 - **remove** — a file with a built-in's name whose front matter says `disabled: true`.
 
 A profile names who runs what. One `model:` string selects binary, model and effort together —
-`<binary>[/<model>][:<effort>]` — for the whole profile, per agent, or per stage. Use `models:`
-instead of `model:` on a profile or agent to define a priority-ordered list: the first entry is the
-primary runner, and the remaining entries are fallbacks tried in order when `--only` or a quota limit
-moves work:
+`<binary>[/<model>][:<effort>]` (efforts: `low`, `medium`, `high`, `xhigh`, `max`) — for the whole
+profile, per agent, or per stage (`dedupe`, `verify`). Use `models:` instead of `model:` on a profile
+or agent to define a priority-ordered list: the first entry is the primary runner, and the remaining
+entries are fallbacks tried in order when `--only` or a quota limit moves work:
 
 ```yaml
 ---
@@ -406,8 +415,10 @@ The provider and CLI determine the actual cache lifetime and charges.
 
 ## What a finding carries
 
-`id`, `file`, `line`, `severity`, `confidence`, `title`, `body`, `fix`, `sources` (the agents that
-raised it), `lenses`, `verdict`, `reason`, and:
+`id`, `file`, `line`, `end_line`, `severity`, `confidence`, `title`, `body`, `fix`, `kind` (`question`
+or `pre_existing` when routed out of defects), `sources` (the agents that raised it), `lenses`,
+`verdict` (`confirmed`, `refined`, `rejected`, `immaterial`, `pre_existing`, `unverified`), `reason`,
+and:
 
 - `evidence` — the source text the finder quoted.
 - `anchor` — what looking that quote up found: `ok`, `moved` (found in one other place; the line was
@@ -420,10 +431,6 @@ raised it), `lenses`, `verdict`, `reason`, and:
 
 Every round keeps a full archive beside its input: composed prompts, each agent's verbatim output,
 findings after every stage, an event log and a manifest with per-agent and per-stage token usage.
-
-[skill/SKILL.md](skill/SKILL.md) is the caller skill for coding agents; [Install](#the-skill-for-claude-code-codex-and-agy) tells how to get it.
-
-MIT.
 
 ## Restrict the material for a review
 
@@ -638,3 +645,7 @@ Recorded CLI streams check provider usage and prices, including a quota refusal.
 Local stand-ins exercise a missed unlock, duplicate evidence, a false quote, a question and a failed merge.
 The tests check the expected verdicts, attribution, missing agents, retry call count and accounting.
 These scenarios test the pipeline. They do not measure live model quality or savings.
+
+## License
+
+MIT.
