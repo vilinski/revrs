@@ -374,7 +374,7 @@ mod tests {
             PathBuf::new(),
             false,
         );
-        assert_eq!(g.on_rate_limit(&r("agy/claude-opus-5-5:high"), &[], None, &[], 0, &Cancel::new()), Recovery::GiveUp(None));
+        assert_eq!(g.on_rate_limit(&r("agy/claude-opus-5-6:high"), &[], None, &[], 0, &Cancel::new()), Recovery::GiveUp(None));
     }
 
     #[test]
@@ -392,7 +392,7 @@ mod tests {
             false,
         );
         let cancel = Cancel::new();
-        let claude_agy = r("agy/claude-opus-5-5:high");
+        let claude_agy = r("agy/claude-opus-5-6:high");
         assert_eq!(g.resolve_initial(&claude_agy, &[], &cancel), None);
         // CLI fallback beats per-agent extra_candidates
         assert_eq!(
@@ -426,13 +426,13 @@ mod tests {
         let past = Utc::now() - chrono::Duration::seconds(5);
         g.mark_exhausted("agy/claude-gpt", Some(past));
         // Expired timestamp is pruned automatically so the group is usable again
-        assert_eq!(g.resolve_initial(&r("agy/claude-opus-5-5:high"), &[], &cancel), None);
+        assert_eq!(g.resolve_initial(&r("agy/claude-opus-5-6:high"), &[], &cancel), None);
 
         // clear_group does not erase a fresher exhaustion recorded with a later reset time
         let future = Utc::now() + chrono::Duration::seconds(300);
         g.mark_exhausted("agy/claude-gpt", Some(future));
-        g.clear_group(&r("agy/claude-opus-5-5:high"), Utc::now());
-        assert_eq!(g.resolve_initial(&r("agy/claude-opus-5-5:high"), &[], &cancel), Some(r("agy/gemini-4-neon:high")));
+        g.clear_group(&r("agy/claude-opus-5-6:high"), Utc::now());
+        assert_eq!(g.resolve_initial(&r("agy/claude-opus-5-6:high"), &[], &cancel), Some(r("agy/gemini-4-neon:high")));
     }
 
     #[test]
@@ -454,7 +454,7 @@ mod tests {
         let later = Utc::now() + chrono::Duration::seconds(500);
         // Mark claude-gpt exhausted with later reset -> falls back to gemini
         assert_eq!(
-            g.on_rate_limit(&r("agy/claude-opus-5-5:high"), &[], Some(later), &[], 0, &cancel),
+            g.on_rate_limit(&r("agy/claude-opus-5-6:high"), &[], Some(later), &[], 0, &cancel),
             Recovery::Fallback(r("agy/gemini-4-neon:high"))
         );
         // Now gemini hits limit with earlier reset -> picks Wait on gemini (10s <= 120s)
@@ -478,7 +478,7 @@ mod tests {
             PathBuf::new(),
             false,
         );
-        match tight.on_rate_limit(&r("agy/claude-opus-5-5:high"), &[], Some(later), &[], 0, &cancel) {
+        match tight.on_rate_limit(&r("agy/claude-opus-5-6:high"), &[], Some(later), &[], 0, &cancel) {
             Recovery::GiveUp(Some(msg)) => assert!(msg.contains("exceeds --max-wait"), "{msg}"),
             other => panic!("expected GiveUp with reason, got {other:?}"),
         }

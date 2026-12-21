@@ -1,9 +1,9 @@
 ---
-description: two agents at xhigh, codex gpt-6.2-astra and claude fable, each carrying every code lens — for a plan, or a change nobody wants to get wrong
-model: claude/fable:xhigh
+description: two agents at xhigh, codex gpt-6.2-astra and claude opus, each carrying every code lens — for a plan, or a change nobody wants to get wrong
+model: claude/opus:xhigh
 agents:
   - {name: astra, lenses: [bugs, intent, conventions, quality, docs, tests, comments, adversarial, security], model: codex/gpt-6.2-astra:xhigh}
-  - {name: fable, lenses: [bugs, intent, conventions, quality, docs, tests, comments, adversarial, security]}
+  - {name: opus, lenses: [bugs, intent, conventions, quality, docs, tests, comments, adversarial, security]}
 ---
 You are one of two reviewers. The other carries the same lenses as you, on a different model. You
 never see their findings, so report what you find yourself without guessing at theirs. Where the two of

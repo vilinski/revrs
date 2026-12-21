@@ -905,7 +905,7 @@ fn agy_check_respects_model_families_and_mid_run_limit_reports_rate_limited() {
         let out = b.cmd(&["check", "--profile", "focused"], &env);
         (out.status.code(), serde_json::from_slice::<Value>(&out.stdout).unwrap_or(Value::Null))
     };
-    let claude_on_agy = "---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n";
+    let claude_on_agy = "---\nmodel: agy/claude-opus-5-6:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n";
     let gemini_on_agy = "---\nmodel: agy/gemini-4-neon:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n";
     // Claude/GPT group at 100%, Gemini at 0%: claude-opus profile is NOT ready, gemini profile IS ready
     let (code, said) = check(claude_on_agy, &[("FAKE_AGY_CLAUDE_5H", "100"), ("FAKE_AGY_GEMINI_5H", "0")]);
@@ -915,7 +915,7 @@ fn agy_check_respects_model_families_and_mid_run_limit_reports_rate_limited() {
     assert_eq!((code, &said["ready"]), (Some(0), &Value::Bool(true)), "{said}");
 
     // Mid-run agy exit 3 third-party limit is classified as rate limited (not a generic crash)
-    b.profile("---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs], model: agy/gemini-4-neon:high}\n---\n");
+    b.profile("---\nmodel: agy/claude-opus-5-6:high\nagents:\n  - {name: bugs, lenses: [bugs], model: agy/gemini-4-neon:high}\n---\n");
     let (_, rep, err) = b.review("01", &["--on-limit", "fail"], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "verify")]);
     let warning = rep["warnings"][0].as_str().unwrap_or_else(|| panic!("{rep}: {err}"));
     assert!(warning.contains("rate limited: 5-hour third-party usage limit reached"), "{warning}");
@@ -926,7 +926,7 @@ fn only_agy_moves_codex_peer_to_gemini_not_third_party_claude() {
     let b = Bench::new("only-agy-safe");
     b.profile(
         "---\n\
-         model: agy/claude-opus-5-5:high\n\
+         model: agy/claude-opus-5-6:high\n\
          agents:\n\
            - {name: bugs, lenses: [bugs]}\n\
            - {name: quality, lenses: [quality], model: agy/gemini-4-neon:high}\n\
@@ -954,7 +954,7 @@ fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
     let b = Bench::new("unattended-fallback");
     b.profile(
         "---\n\
-         model: agy/claude-opus-5-5:high\n\
+         model: agy/claude-opus-5-6:high\n\
          agents:\n\
            - {name: bugs, lenses: [bugs]}\n\
            - {name: quality, lenses: [quality], model: agy/gemini-4-neon:high}\n\
@@ -971,7 +971,7 @@ fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
     let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap();
     assert_eq!(bugs["requested_model"], "gemini-4-neon");
-    assert_eq!(bugs["moved_from"], "agy/claude-opus-5-5:high");
+    assert_eq!(bugs["moved_from"], "agy/claude-opus-5-6:high");
     assert!(err.contains("quota limited, runs on agy/gemini-4-neon:high"), "{err}");
 
     // 2. Mid-run verify fallback (reproduces the incident: find+dedupe succeed on claude, verify hits exit 3)
@@ -990,13 +990,13 @@ fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
     let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap();
     assert_eq!(bugs["requested_model"], "gemini-4-neon");
-    assert_eq!(bugs["moved_from"], "agy/claude-opus-5-5:high");
+    assert_eq!(bugs["moved_from"], "agy/claude-opus-5-6:high");
 }
 
 #[test]
 fn on_limit_wait_waits_for_reset_respects_max_wait_and_cancels_on_sigint() {
     let b = Bench::new("unattended-wait");
-    b.profile("---\nmodel: agy/claude-opus-5-5:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n");
+    b.profile("---\nmodel: agy/claude-opus-5-6:high\nagents:\n  - {name: bugs, lenses: [bugs]}\n---\n");
 
     // 1. Mid-run wait: verify hits limit with Resets in 500ms once, waits, retries, succeeds
     let once = b.root.join("once-mid");
@@ -1072,9 +1072,9 @@ fn on_limit_wait_waits_for_reset_respects_max_wait_and_cancels_on_sigint() {
     // (does not sleep for the shorter reset only to fail on the longer one)
     b.profile(
         "---\n\
-         model: agy/claude-opus-5-5:high\n\
+         model: agy/claude-opus-5-6:high\n\
          agents:\n\
-           - {name: a, lenses: [bugs], model: agy/claude-opus-5-5:high}\n\
+           - {name: a, lenses: [bugs], model: agy/claude-opus-5-6:high}\n\
            - {name: b, lenses: [bugs], model: agy/gemini-4-neon:high}\n\
          ---\n",
     );
@@ -1096,7 +1096,7 @@ fn quota_threshold_and_stderr_quota_group_summary() {
     let b = Bench::new("threshold-summary");
     b.profile(
         "---\n\
-         model: agy/claude-opus-5-5:high\n\
+         model: agy/claude-opus-5-6:high\n\
          agents:\n\
            - {name: bugs, lenses: [bugs]}\n\
            - {name: quality, lenses: [quality], model: agy/gemini-4-neon:high}\n\

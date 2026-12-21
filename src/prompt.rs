@@ -829,7 +829,7 @@ mod tests {
     #[test]
     fn only_avoids_scarce_agy_third_party_runner_and_respects_explicit_fallback() {
         let yaml = "\
-model: agy/claude-opus-5-5:high
+model: agy/claude-opus-5-6:high
 agents:
   - {name: bugs+intent, lenses: [bugs, intent]}
   - {name: conventions+quality, lenses: [conventions, quality], model: agy/gemini-4-neon:high}
@@ -839,7 +839,7 @@ stages:
 ";
         let p = parse_profile("plus", yaml, String::new()).unwrap().unwrap();
         let (moved, notes) = p.only(&["agy".into()]).unwrap();
-        // adversarial-codex and verify must NOT pile onto agy/claude-opus-5-5:high when agy/gemini-4-neon:high is kept
+        // adversarial-codex and verify must NOT pile onto agy/claude-opus-5-6:high when agy/gemini-4-neon:high is kept
         let adv = moved.agents.iter().find(|a| a.name == "adversarial-codex").unwrap();
         assert_eq!(adv.runner.to_string(), "agy/gemini-4-neon:high");
         assert_eq!(adv.moved_from, "codex/gpt-6.2-sol:high");
@@ -847,13 +847,13 @@ stages:
         assert!(notes.iter().any(|n| n.contains("stage verify:") && n.contains("agy/gemini-4-neon:high")), "{notes:?}");
         // bugs+intent was already on agy and stays untouched
         let bugs = moved.agents.iter().find(|a| a.name == "bugs+intent").unwrap();
-        assert_eq!(bugs.runner.to_string(), "agy/claude-opus-5-5:high");
+        assert_eq!(bugs.runner.to_string(), "agy/claude-opus-5-6:high");
         assert!(bugs.moved_from.is_empty());
 
         // Profile `models:` defines primary + ordered fallback chain (and inherits effort)
         let with_models = "\
 models:
-  - agy/claude-opus-5-5:high
+  - agy/claude-opus-5-6:high
   - agy/gemini-4-neon:medium
   - codex/gpt-6.2-sol
 agents:
@@ -861,7 +861,7 @@ agents:
   - {name: adversarial-codex, lenses: [adversarial], models: [codex/gpt-6.2-sol:high, agy/gemini-4-flash:low]}
 ";
         let p_models = parse_profile("plus", with_models, String::new()).unwrap().unwrap();
-        assert_eq!(p_models.runner.to_string(), "agy/claude-opus-5-5:high");
+        assert_eq!(p_models.runner.to_string(), "agy/claude-opus-5-6:high");
         assert_eq!(
             p_models.fallbacks.iter().map(ToString::to_string).collect::<Vec<_>>(),
             vec!["agy/gemini-4-neon:medium", "codex/gpt-6.2-sol:high"]
@@ -886,16 +886,16 @@ agents:
 
         // When only third-party agy runners exist, --only agy still falls back to them
         let claude_only =
-            "model: agy/claude-opus-5-5:high\nagents:\n  - {name: a, lenses: [bugs]}\n  - {name: b, lenses: [bugs], model: codex}\n";
+            "model: agy/claude-opus-5-6:high\nagents:\n  - {name: a, lenses: [bugs]}\n  - {name: b, lenses: [bugs], model: codex}\n";
         let p_co = parse_profile("co", claude_only, String::new()).unwrap().unwrap();
         let (moved_co, _) = p_co.only(&["agy".into()]).unwrap();
-        assert_eq!(moved_co.agents[1].runner.to_string(), "agy/claude-opus-5-5:high");
+        assert_eq!(moved_co.agents[1].runner.to_string(), "agy/claude-opus-5-6:high");
 
         // Quota-aware reroute moves only exhausted runners (agy/claude-gpt) while keeping healthy runners untouched
         let (rerouted, stage_notes) = p.reroute("quota limited", |r| !crate::check::is_agy_third_party(r), &[]).unwrap();
         assert_eq!(rerouted.runner.to_string(), "agy/gemini-4-neon:high");
         assert_eq!(rerouted.agents[0].runner.to_string(), "agy/gemini-4-neon:high");
-        assert_eq!(rerouted.agents[0].moved_from, "agy/claude-opus-5-5:high");
+        assert_eq!(rerouted.agents[0].moved_from, "agy/claude-opus-5-6:high");
         assert_eq!(rerouted.agents[2].runner.to_string(), "codex/gpt-6.2-sol:high", "healthy codex agent stays put");
         assert!(stage_notes.iter().any(|n| n.contains("stage dedupe:") && n.contains("quota limited")));
     }

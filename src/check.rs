@@ -784,14 +784,14 @@ mod tests {
         assert_eq!(limits.len(), 4);
         assert_eq!(prob_gemini, None, "gemini models are not blocked by Claude/GPT exhaustion");
 
-        let (_, prob_claude) = agy_limits(&raw, &["claude-opus-5-5"], 100.0);
+        let (_, prob_claude) = agy_limits(&raw, &["claude-opus-5-6"], 100.0);
         assert!(prob_claude.as_deref().unwrap().contains("Claude and GPT models, 5h"), "{prob_claude:?}");
 
         let (_, prob_gpt) = agy_limits(&raw, &["gpt-6.2-sol"], 100.0);
         assert!(prob_gpt.as_deref().unwrap().contains("Claude and GPT models, 5h"), "{prob_gpt:?}");
 
         // Mixed profile naming both families is blocked when either relevant family is exhausted
-        let (_, prob_both) = agy_limits(&raw, &["gemini-4-neon", "claude-opus-5-5"], 100.0);
+        let (_, prob_both) = agy_limits(&raw, &["gemini-4-neon", "claude-opus-5-6"], 100.0);
         assert!(prob_both.as_deref().unwrap().contains("Claude and GPT models, 5h"), "{prob_both:?}");
 
         // Unknown or empty model name falls back conservatively to checking all groups
@@ -800,14 +800,14 @@ mod tests {
 
         // Reverse: Gemini exhausted, Claude/GPT free
         let raw_rev = make(0.0, 1.0);
-        assert_eq!(agy_limits(&raw_rev, &["claude-opus-5-5"], 100.0).1, None);
+        assert_eq!(agy_limits(&raw_rev, &["claude-opus-5-6"], 100.0).1, None);
         assert!(agy_limits(&raw_rev, &["gemini-4-neon"], 100.0).1.unwrap().contains("Gemini Models, 5h"));
 
         // Status::problem_for evaluates individual models without re-querying
         let st = Status { executor: "agy".into(), path: Some("/usr/bin/agy".into()), limits, problem: prob_both, ..Default::default() };
         assert_eq!(st.problem_for("gemini-4-neon", 100.0), None);
-        assert!(st.is_quota_problem("claude-opus-5-5", 100.0));
-        assert!(st.reset_at_for("claude-opus-5-5", 100.0).is_some());
+        assert!(st.is_quota_problem("claude-opus-5-6", 100.0));
+        assert!(st.reset_at_for("claude-opus-5-6", 100.0).is_some());
 
         // Unknown usage group name falls back conservatively
         let unknown_groups = json!({
@@ -830,10 +830,10 @@ mod tests {
             }]}}
         })
         .to_string();
-        let (limits, prob) = agy_limits(&both_hit, &["claude-opus-5-5"], 100.0);
+        let (limits, prob) = agy_limits(&both_hit, &["claude-opus-5-6"], 100.0);
         assert!(prob.as_deref().unwrap().contains("Claude and GPT models, weekly"), "{prob:?}");
         let st = Status { executor: "agy".into(), path: Some("/usr/bin/agy".into()), limits, problem: prob, ..Default::default() };
-        assert_eq!(st.reset_at_for("claude-opus-5-5", 100.0), Some(DateTime::parse_from_rfc3339("2026-12-26T12:30:00Z").unwrap().to_utc()));
+        assert_eq!(st.reset_at_for("claude-opus-5-6", 100.0), Some(DateTime::parse_from_rfc3339("2026-12-26T12:30:00Z").unwrap().to_utc()));
     }
 
     #[test]
@@ -857,13 +857,13 @@ mod tests {
     fn quota_summary_counts_agents_and_stages_per_group_with_usage() {
         let r = |s: &str| Runner::parse(s).unwrap();
         let agents = vec![
-            r("agy/claude-opus-5-5:high"),
+            r("agy/claude-opus-5-6:high"),
             r("agy/gemini-4-neon:high"),
-            r("agy/claude-opus-5-5:high"),
+            r("agy/claude-opus-5-6:high"),
             r("agy/gemini-4-neon:high"),
             r("agy/gemini-4-neon:high"),
         ];
-        let stages = vec![r("agy/claude-opus-5-5:high"), r("agy/claude-opus-5-5:high")];
+        let stages = vec![r("agy/claude-opus-5-6:high"), r("agy/claude-opus-5-6:high")];
         let statuses = vec![Status {
             executor: "agy".into(),
             limits: vec![
