@@ -1,14 +1,14 @@
 //! The agy (Antigravity) CLI in print mode, decoded from its stream-json output.
 
 use super::proc::{self, Lines, Live, Spec};
-use super::{EvKind, Opts, Request, RunResult, Runner, Sink, narration_contract};
+use super::{EvKind, Opts, Request, RunResult, Runner, Sink, narration_contract, plain};
 use crate::util::{Prefix, clamp, flatten, fmt_duration, json_prefix, tool_arg};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Error substrings from agy that indicate a quota or rate limit rather than a generic crash.
-const LIMIT_PATTERNS: [&str; 8] = [
+const LIMIT_PATTERNS: [&str; 10] = [
     "usage limit",
     "rate limit",
     "limit reached",
@@ -17,11 +17,13 @@ const LIMIT_PATTERNS: [&str; 8] = [
     "429 too many requests",
     "too many requests",
     "exhausted your capacity",
+    "quota reached",
+    "resource_exhausted",
 ];
 
 fn is_rate_limit(s: &str) -> bool {
-    let lower = s.to_lowercase().replace(['’', '\u{2018}'], "'");
-    LIMIT_PATTERNS.iter().any(|p| lower.contains(p))
+    let text = plain(s);
+    LIMIT_PATTERNS.iter().any(|p| text.contains(p))
 }
 
 /// The per-run settings overlay. Denying write_file covers every file-writing tool and a subagent
@@ -106,11 +108,7 @@ impl Runner for Agy {
         if res.exit_code != 0 && !res.rate_limited && !res.idle_timed_out && res.structured.is_none() && !state.saw_result_error {
             let err_line = err_limit.into_inner().unwrap();
             if !err_line.is_empty() {
-                let msg = clamp(&flatten(&err_line));
-                res.rate_limited = true;
-                res.rate_limit = msg.clone();
-                res.rate_limit_reset_at = crate::check::parse_reset_at(&msg);
-                sink(EvKind::RateLimit, msg);
+                res.limited(clamp(&flatten(&err_line)), sink);
             }
         }
         Ok(res)
@@ -140,10 +138,7 @@ impl Stream {
                 self.saw_result_error = true;
                 let msg = clamp(&flatten(s("error")));
                 if is_rate_limit(&msg) {
-                    self.res.rate_limited = true;
-                    self.res.rate_limit = msg.clone();
-                    self.res.rate_limit_reset_at = crate::check::parse_reset_at(&msg);
-                    sink(EvKind::RateLimit, msg);
+                    self.res.limited(msg, sink);
                 } else {
                     sink(EvKind::Info, clamp(&format!("agy error: {msg}")));
                 }
@@ -300,6 +295,23 @@ mod tests {
         assert!((4 * 3600 + 53 * 60..=4 * 3600 + 53 * 60 + 10).contains(&delta), "delta={delta}");
         let ev = events.lock().unwrap();
         assert!(ev.iter().any(|(k, t)| *k == EvKind::RateLimit && t.contains("5-hour third-party usage limit reached")));
+    }
+
+    #[test]
+    fn individual_quota_error_is_detected_with_reset_time() {
+        let error = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 97h27m31s.";
+        let mut st = Stream { structured: true, shape: "findings".into(), ..Default::default() };
+        let before = chrono::Utc::now();
+        st.line(&json!({"event": "result", "result": {"status": "ERROR", "error": error}}).to_string(), &|_, _| {});
+        assert!(st.res.rate_limited);
+        assert_eq!(st.res.rate_limit, error);
+        let reset = st.res.rate_limit_reset_at.expect("reset time parsed from Resets in 97h27m31s");
+        let expected = 97 * 3600 + 27 * 60 + 31;
+        let delta = (reset - before).num_seconds();
+        assert!((expected..=expected + 10).contains(&delta), "delta={delta}");
+        // the status alone is enough, whatever words the message uses
+        assert!(is_rate_limit(r#"AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}"#));
+        assert!(!is_rate_limit("Please upgrade your subscription to use this model."));
     }
 
     #[test]

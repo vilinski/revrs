@@ -1,16 +1,15 @@
 //! The verify stage: one agent per group, each seeing only its own findings so it cannot anchor on a
 //! neighbouring one. Every finding comes back with a verdict and is routed by it.
 
-use super::limit::Recovery;
+use super::limit::Recoverer;
 use super::{Ctx, Event, K_DEGRADED, K_DONE, K_NOTE, K_STARTED};
-use crate::check::quota_group;
 use crate::exec::Request;
 use crate::finding::{
     self, CONFIRMED, Finding, IMMATERIAL, PRE_EXISTING, REFINED, REJECTED, Report, Stage, StageRun, UNVERIFIED, sev_weight,
 };
 use crate::prompt::Runner;
 use crate::task;
-use crate::util::{de_int, de_str, fmt_duration};
+use crate::util::{de_int, de_str};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
@@ -113,10 +112,9 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
         // prompt tree that does not compose is a config error every group would hit identically, so it
         // fails the run rather than degrading each group in turn.
         let (prompt, mut runner) = cfg.set.resolve_stage(cfg.profile, "verify").map_err(|e| format!("resolve verify stage: {e}"))?;
-        let mut stage_note = String::new();
-        if let Some(next) = ctx.quota.resolve_initial(&runner, &[], &cfg.cancel) {
-            ctx.emit(Event::new(K_NOTE, "verify", format!("{runner} quota limited, falling back to {next}")));
-            stage_note = format!("fallback: {next}");
+        let mut totals = StageRun::on(&runner);
+        if let Some(next) = ctx.initial_fallback("verify", &runner, &[]) {
+            totals.moved_to(&next);
             runner = next;
         }
         name_groups(&mut groups);
@@ -124,20 +122,10 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
         for g in &groups {
             let vars = cfg.compose.with(&[("FINDINGS", finding::verify_block(&g.findings))]);
             let text = vars.render(&prompt.body).map_err(|e| format!("compose verify prompt for {}: {e}", g.name))?;
-            // one file per group: a single verify.md would lose every prompt but the last
-            ctx.save(
-                &format!("{}/verify-{}.md", task::STAGE_PROMPT_DIR, g.name),
-                format!("{text}{}", ctx.schema_suffix(&runner.executor, Stage::Verify)).as_bytes(),
-            );
+            save_prompt(ctx, g, &text, &runner);
             texts.push(text);
         }
-        let totals = Mutex::new(StageRun {
-            executor: runner.executor.clone(),
-            model: runner.model.clone(),
-            effort: runner.effort.clone(),
-            note: stage_note,
-            ..Default::default()
-        });
+        let totals = Mutex::new(totals);
         judged = std::thread::scope(|s| {
             let handles: Vec<_> = groups
                 .iter()
@@ -169,8 +157,13 @@ pub(super) fn run(ctx: &Ctx<'_>, rep: &mut Report) -> Result<StageRun, String> {
     Ok(stage)
 }
 
+/// One file per group: a single verify.md would lose every prompt but the last.
+fn save_prompt(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner) {
+    ctx.save_prompt(&format!("{}/verify-{}.md", task::STAGE_PROMPT_DIR, g.name), text, &runner.executor, Stage::Verify);
+}
+
 /// Runs one group. Verification is single-attempt for non-quota failures (never dropping findings and
-/// marking them `unverified`), while rate and usage limits recover through [`QuotaGuard`] (fallback or
+/// marking them `unverified`), while rate and usage limits recover through [`Recoverer`] (fallback or
 /// bounded reset wait).
 fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, totals: &Mutex<StageRun>) -> (Vec<Finding>, Option<String>) {
     let agent = format!("verify {}", g.shown);
@@ -178,32 +171,23 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
         ctx.emit(Event::new(K_DEGRADED, &agent, err.clone()));
         (g.findings.iter().cloned().map(|f| Finding { verdict: UNVERIFIED.into(), ..f }).collect(), Some(err))
     };
-    let record_switch = |active: &mut Runner, next: Runner| {
-        if active.executor != next.executor {
-            ctx.save(
-                &format!("{}/verify-{}.md", task::STAGE_PROMPT_DIR, g.name),
-                format!("{text}{}", ctx.schema_suffix(&next.executor, Stage::Verify)).as_bytes(),
-            );
+    let switched = |from: &Runner, to: &Runner| {
+        if from.executor != to.executor {
+            save_prompt(ctx, g, text, to);
         }
-        let mut t = totals.lock().unwrap();
-        t.executor = next.executor.clone();
-        t.model = next.model.clone();
-        t.effort = next.effort.clone();
-        t.note = format!("fallback: {next}");
-        *active = next;
+        totals.lock().unwrap().moved_to(to);
     };
     if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
         return fail(e);
     }
     let mut active = runner.clone();
-    if let Some(next) = ctx.quota.resolve_initial(&active, &[], &ctx.cfg.cancel) {
-        ctx.emit(Event::new(K_NOTE, &agent, format!("{active} quota limited, falling back to {next}")));
-        record_switch(&mut active, next);
+    if let Some(next) = ctx.initial_fallback(&agent, &active, &[]) {
+        switched(&active, &next);
+        active = next;
     }
     ctx.emit(Event::new(K_STARTED, &agent, g.keys.join(", ")));
     let who = format!("verify {}", g.name);
-    let mut tried_groups = vec![quota_group(&active)];
-    let mut waits_done = 0usize;
+    let mut limits = Recoverer::new(ctx, &agent, &active, &[], true);
     let raw = loop {
         let req = Request {
             prompt: text,
@@ -225,50 +209,8 @@ fn judge(ctx: &Ctx<'_>, g: &Group, text: &str, runner: &Runner, index: usize, to
                 break raw;
             }
             Err(f) if !blind && f.rate_limited => {
-                if ctx.cfg.cancel.is_set() {
-                    ctx.stagger.release();
-                    return fail(f.reason);
-                }
-                match ctx.quota.on_rate_limit(&active, &[], f.reset_at, &tried_groups, waits_done, &ctx.cfg.cancel) {
-                    Recovery::Fallback(next) => {
-                        ctx.emit(Event::new(K_NOTE, &agent, format!("{active} rate limited, falling back to {next}")));
-                        record_switch(&mut active, next);
-                        let grp = quota_group(&active);
-                        if !tried_groups.contains(&grp) {
-                            tried_groups.push(grp);
-                        }
-                        continue;
-                    }
-                    Recovery::Wait { runner: next, wait } => {
-                        waits_done += 1;
-                        ctx.stagger.release();
-                        ctx.emit(Event::new(
-                            K_NOTE,
-                            &agent,
-                            format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)),
-                        ));
-                        let ok = ctx.quota.wait(wait, &ctx.cfg.cancel, |rem| {
-                            ctx.emit(Event::new(K_NOTE, &agent, format!("still waiting for quota reset ({} left)", fmt_duration(rem))));
-                        });
-                        if !ok {
-                            return fail(format!("wait for quota reset: {}", ctx.cfg.cancel.cause()));
-                        }
-                        ctx.quota.clear_group(&next, chrono::Utc::now());
-                        if next != active {
-                            record_switch(&mut active, next);
-                        }
-                        if let Err(e) = ctx.stagger.acquire(index, &ctx.cfg.cancel) {
-                            return fail(e);
-                        }
-                        continue;
-                    }
-                    Recovery::GiveUp(extra) => {
-                        if let Some(msg) = extra {
-                            ctx.emit(Event::new(K_NOTE, &agent, msg));
-                        }
-                        ctx.stagger.release();
-                        return fail(f.reason);
-                    }
+                if let Err(e) = limits.recover(&mut active, f, switched) {
+                    return fail(e);
                 }
             }
             Err(f) if !blind => {

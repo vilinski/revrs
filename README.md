@@ -160,7 +160,7 @@ codex plugin add \
   revrs@vilinski
 ```
 
-Antigravity (`agy`), converting the Claude Code plugin:
+Antigravity (`agy`), which imports the plugins that Claude Code has installed:
 
 ```
 agy plugin import claude
@@ -172,7 +172,8 @@ In Claude Code 2.1.275 or later, 1 step is sufficient:
 /plugin install revrs --marketplace vilinski/skills
 ```
 
-To get a new version, update the marketplace, and in Claude Code also the plugin:
+To get a new version, update the marketplace, and in Claude Code also the plugin.
+`agy` imports the updated Claude Code plugins again; without `--force` it keeps the old copy:
 
 ```
 claude plugin marketplace update \
@@ -180,9 +181,10 @@ claude plugin marketplace update \
 claude plugin update \
   revrs@vilinski
 codex plugin marketplace upgrade
+agy plugin import claude --force
 ```
 
-The [skills CLI](https://github.com/vercel-labs/skills) installs the skill for Claude Code and Codex with one command.
+The [skills CLI](https://github.com/vercel-labs/skills) installs the skill for Claude Code, Codex and agy with one command.
 Use one method on one computer: two methods give two copies of the skill.
 
 ```
@@ -192,6 +194,7 @@ npx skills add \
   --global \
   --agent claude-code \
   --agent codex \
+  --agent antigravity-cli \
   --yes
 ```
 
@@ -260,7 +263,8 @@ finding `new` or `recurring`.
 | `grill-me` | two lens pairs, each on two models, every agent adversarial |
 | `expert` | two models at `xhigh` effort, each carrying every code lens — also reads a plan or a design |
 
-To run any profile on a single CLI, add `--only claude` or `--only codex`: the profile keeps its shape and lenses.
+To run any profile on a single CLI on purpose, add `--only claude`, `--only codex` or `--only agy`: the profile keeps its shape and lenses.
+Under `on-limit = auto` (the default) or `fallback`, a usage limit needs no `--only`: when every other CLI is limited, the `models:` list moves the whole review to the free one.
 
 Lenses: `bugs`, `intent`, `conventions`, `quality`, `docs`, `tests`, `comments`, `adversarial`,
 `security`, `fixes`.
@@ -326,7 +330,7 @@ and `--quota-threshold`.
 
 | CLI | installed | signed in | usage limit |
 |---|---|---|---|
-| `claude` | yes | yes | yes (per-model windows scoped, e.g. Fable) |
+| `claude` | yes | yes | yes (per-model windows scoped, e.g. Opus or Sonnet) |
 | `codex` | yes | yes | yes (bypassed when credits or `CODEX_API_KEY` pay) |
 | `agy` | yes | no | yes (per model family: `gemini-*` vs `claude-*`/`gpt-*`) |
 | `opencode` | yes | no | no |
@@ -481,7 +485,7 @@ The ID starts with `sha256:` and has 64 lowercase hex digits after the colon.
 Tags and remote references do not select an image.
 The command uses the local Docker socket at /var/run/docker.sock and never pulls an image.
 It skips project settings, model CLIs, history, archives and quote checks.
-It does not change the isolation of Claude, Codex or any ordinary review.
+It does not change the isolation of Claude, Codex, agy or any ordinary review.
 
 Build a Linux image with an executable /reviewer and all its dependencies, including any local model weights.
 Use a CPU model that fits in 8 GiB with at most 128 processes and threads.
@@ -586,12 +590,12 @@ revrs --task "$task" --round 01 --profile focused --review-key "$key"
 
 If only quota limits degraded finders, create round 02 and copy the identical input tree.
 Set input to the new input directory.
-For example, if Codex hit its limit, use Claude for the remaining work.
+For example, if Codex hit its limit, use Claude and agy for the remaining work.
 
 ```sh
 python3 tools/review_key.py "$HEAD_SHA" "$input" > "$key" || exit 1
 revrs --task "$task" --round 02 --profile focused --review-key "$key" \
-  --reuse-find 01 --only claude
+  --reuse-find 01 --only claude,agy
 ```
 
 The caller supplies SHA-256 hashes and the revision.
@@ -620,7 +624,8 @@ Each row lists agent and stage tokens, time and cost.
 Agent duration includes the wait for a slot and retries.
 Parallel durations overlap.
 The cost object sums Claude result totals and OpenCode step prices in USD.
-It counts missing prices in unknown.
+Codex and agy report no price.
+The object counts missing prices in unknown.
 Treat known_usd as a subtotal when unknown is positive.
 A missing provider price or historical cost record leaves total_usd and usd_per_kept_finding null.
 An empty result also leaves the unit price null.

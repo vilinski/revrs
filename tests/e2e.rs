@@ -99,6 +99,11 @@ impl Bench {
     }
 }
 
+/// What the report says about the agent `name`.
+fn agent<'a>(rep: &'a Value, name: &str) -> &'a Value {
+    rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap()
+}
+
 impl Drop for Bench {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
@@ -202,7 +207,7 @@ fn a_degraded_peer_does_not_cost_the_run_and_skips_the_merge() {
     assert!(err.contains("degraded: agent adversarial rate limited: You’ve hit your usage limit") && err.contains("8:48 AM"), "{err}");
     assert_eq!(b.calls().iter().filter(|c| c["bin"] == "codex").count(), 1);
     // the report says why, so a caller can tell a usage limit from a crash without the event log
-    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "adversarial").unwrap().clone();
+    let peer = agent(&rep, "adversarial");
     assert!(peer["reason"].as_str().unwrap().contains("usage limit") && peer["executor"] == "codex", "{peer}");
     let agents = b.root.join("repo/.revrs/tasks/pr-1/01/agents");
     assert!(!agents.join("adversarial.retry.log").exists());
@@ -240,7 +245,7 @@ fn a_codex_whose_sandbox_refused_every_command_is_not_a_clean_review() {
     // an agent that says so in prose met the same sandbox: a second launch would meet it again
     let (code, rep, err) = b.review("04", &[], &env("prose"));
     assert_eq!(code, 3, "{err}");
-    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "adversarial").unwrap().clone();
+    let peer = agent(&rep, "adversarial");
     assert!(peer["reason"].as_str().unwrap().contains("could not read the change"), "{peer}");
     assert!(!err.contains("retrying"), "{err}");
 }
@@ -289,10 +294,10 @@ fn only_moves_a_peer_onto_a_kept_executor_and_keeps_its_lens() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(b.calls().iter().filter(|c| c["bin"] == "codex").count(), 0, "codex is never started");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]));
-    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "adversarial").unwrap().clone();
+    let peer = agent(&rep, "adversarial");
     assert_eq!((peer["executor"].as_str(), peer["moved_from"].as_str()), (Some("claude"), Some("codex/gpt-6.2-sol:high")), "{peer}");
     assert!(err.contains("agent adversarial: codex/gpt-6.2-sol:high skipped by --only, runs on claude/opus:high"), "{err}");
-    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap().clone();
+    let bugs = agent(&rep, "bugs");
     assert!(bugs.get("moved_from").is_none(), "an agent left in place carries no mark: {bugs}");
 }
 
@@ -304,7 +309,7 @@ fn a_claude_limit_degrades_its_agents_and_only_codex_reviews_without_claude() {
     assert_eq!(code, 1, "the codex peer still reports a finding at the gate\n{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!(["bugs"]), "{err}");
     // the reason names the window and when it resets, so the caller knows how long to keep --only
-    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap().clone();
+    let bugs = agent(&rep, "bugs");
     assert!(bugs["reason"].as_str().unwrap().contains("five_hour limit reached, resets 20"), "{bugs}");
     assert!(!err.contains("retrying"), "a usage limit is not retried\n{err}");
     let agents = b.root.join("repo/.revrs/tasks/pr-1/01/agents");
@@ -315,7 +320,7 @@ fn a_claude_limit_degrades_its_agents_and_only_codex_reviews_without_claude() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(b.calls().iter().filter(|c| c["bin"] == "claude").count(), before, "claude is never started\n{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
-    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap().clone();
+    let bugs = agent(&rep, "bugs");
     assert_eq!((bugs["executor"].as_str(), bugs["moved_from"].as_str()), (Some("codex"), Some("claude/opus:high")), "{bugs}");
     assert!(err.contains("stage verify: claude/opus:high skipped by --only, runs on codex/"), "{err}");
 }
@@ -842,9 +847,9 @@ fn only_what_would_start_is_checked() {
     assert_eq!((code, said["executors"].as_array().map(Vec::len)), (Some(2), Some(1)), "{said}");
     assert_eq!(said["only"], serde_json::json!(["codex"]), "{said}");
     // --only claude would move peer to the default model, whose own limit is used up
-    let moved = "---\nmodel: claude/fable\nagents:\n  - {name: bugs, lenses: [bugs], model: claude/sonnet}\n  - {name: peer, lenses: [bugs], model: codex}\n---\n";
+    let moved = "---\nmodel: claude/opus\nagents:\n  - {name: bugs, lenses: [bugs], model: claude/sonnet}\n  - {name: peer, lenses: [bugs], model: codex}\n---\n";
     let quiet = ["--no-dedupe", "--no-verify"];
-    let out = |fable| check(moved, &quiet, &["claude", "codex"], &[("FAKE_CODEX_CHECK", "logged-out"), ("FAKE_CLAUDE_FABLE", fable)]);
+    let out = |opus| check(moved, &quiet, &["claude", "codex"], &[("FAKE_CODEX_CHECK", "logged-out"), ("FAKE_CLAUDE_OPUS", opus)]);
     assert_eq!(out("10").1["only"], serde_json::json!(["claude"]));
     let (code, said) = out("100");
     assert_eq!((code, &said["only"]), (Some(2), &serde_json::json!([])), "{said}");
@@ -935,7 +940,7 @@ fn only_agy_moves_codex_peer_to_gemini_not_third_party_claude() {
     );
     let (code, rep, err) = b.review("01", &["--only", "agy"], &[]);
     assert_eq!(code, 1, "{err}");
-    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "peer").unwrap();
+    let peer = agent(&rep, "peer");
     assert_eq!(peer["executor"], "agy");
     assert_eq!(peer["requested_model"], "gemini-4-neon");
     assert_eq!(peer["moved_from"], "codex/gpt-6.2-sol:high");
@@ -954,7 +959,7 @@ fn only_agy_moves_codex_peer_to_gemini_not_third_party_claude() {
     );
     let (code, rep, err) = b.review("02", &["--only", "agy"], &[]);
     assert_eq!(code, 1, "{err}");
-    let peer = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "peer").unwrap();
+    let peer = agent(&rep, "peer");
     assert_eq!(peer["requested_model"], "gemini-4-flash");
     assert_eq!(peer["effort"], "medium");
 }
@@ -979,7 +984,7 @@ fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
     assert_eq!(out.status.code(), Some(1), "{err}");
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
-    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap();
+    let bugs = agent(&rep, "bugs");
     assert_eq!(bugs["requested_model"], "gemini-4-neon");
     assert_eq!(bugs["moved_from"], "agy/claude-opus-5-6:high");
     assert!(err.contains("quota limited, runs on agy/gemini-4-neon:high"), "{err}");
@@ -998,9 +1003,37 @@ fn on_limit_auto_recovers_from_preflight_and_mid_run_agy_quota_exhaustion() {
         b.review("03", &["--on-limit", "fallback"], &[("FAKE_AGY_LIMIT_MODEL", "claude"), ("FAKE_AGY_LIMIT_STAGE", "find")]);
     assert_eq!(code, 1, "{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
-    let bugs = rep["sources"]["agents"].as_array().unwrap().iter().find(|a| a["name"] == "bugs").unwrap();
+    let bugs = agent(&rep, "bugs");
     assert_eq!(bugs["requested_model"], "gemini-4-neon");
     assert_eq!(bugs["moved_from"], "agy/claude-opus-5-6:high");
+}
+
+#[test]
+fn agy_individual_quota_moves_the_agent_instead_of_degrading_it() {
+    let b = Bench::new("agy-individual-quota");
+    b.profile(
+        "---\n\
+         models:\n\
+           - agy/gemini-4-neon:high\n\
+           - agy/claude-opus-5-6:high\n\
+         agents:\n\
+           - {name: bugs, lenses: [bugs]}\n\
+         ---\n",
+    );
+    for (round, source) in [("01", "result"), ("02", "stderr")] {
+        let (code, rep, err) = b.review(
+            round,
+            &[],
+            &[("FAKE_AGY_LIMIT_MODEL", "gemini"), ("FAKE_AGY_INDIVIDUAL_QUOTA", source), ("FAKE_AGY_RESET_IN", "97h27m31s")],
+        );
+        assert_eq!(code, 1, "{source}: {err}");
+        assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{source}: {err}");
+        let bugs = agent(&rep, "bugs");
+        assert_eq!(bugs["requested_model"], "claude-opus-5-6", "{source}: {err}");
+        assert_eq!(bugs["moved_from"], "agy/gemini-4-neon:high", "{source}: {err}");
+        assert!(err.contains("Individual quota reached"), "{source}: {err}");
+        assert!(!err.contains("retrying"), "a quota is not a crash to retry, {source}: {err}");
+    }
 }
 
 #[test]
@@ -1175,6 +1208,31 @@ fn profile_models_list_falls_back_in_order() {
 }
 
 #[test]
+fn a_sonnet_only_limit_leaves_opus_as_a_fallback() {
+    let b = Bench::new("sonnet-only");
+    b.profile(
+        "---\n\
+         models:\n\
+           - codex/gpt-6.2-sol:high\n\
+           - claude/sonnet:high\n\
+           - claude/opus:high\n\
+         agents:\n\
+           - {name: bugs, lenses: [bugs]}\n\
+         ---\n",
+    );
+    b.round("01");
+    // codex runs out mid-run; the live check of claude then finds only the window of Sonnet used up
+    let env = b.on_path(&["claude", "codex"], &[("FAKE_CODEX_FAIL", "1"), ("FAKE_CLAUDE_SONNET", "100")]);
+    let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let out = b.cmd(&["--task", "pr-1", "--round", "01", "--profile", "focused", "--on-limit", "fallback"], &env_ref);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("falling back to claude/opus:high"), "{err}");
+    let models: Vec<Value> = b.calls().into_iter().filter(|c| c["bin"] == "claude").map(|c| c["args"].clone()).collect();
+    assert!(!models.is_empty() && models.iter().all(|a| !a.to_string().contains("sonnet")), "{models:?}");
+}
+
+#[test]
 fn limit_and_guard_do_not_burn_extra_invocations() {
     let profile = "---\n\
          models:\n\
@@ -1221,7 +1279,7 @@ fn limit_and_guard_do_not_burn_extra_invocations() {
         assert_eq!(count_bin(&calls, "codex"), 0, "healthy agy must not spill into codex: {calls:?}");
     }
 
-    // C. Every quota group hits mid-run 429 under --on-limit fallback: bounded calls, no retry storm, exits degraded (3)
+    // C. Every quota group hits mid-run 429 under --on-limit fallback: bounded calls, no retry storm. No source is left to report, so exit 2
     {
         let b = Bench::new("burn-all-limited");
         b.profile(profile);
@@ -1238,7 +1296,7 @@ fn limit_and_guard_do_not_burn_extra_invocations() {
     }
 
     // D. Simulated codeburn guard / non-rate-limit hard stop: at most 1 retry (2 calls total),
-    // never burns fallback models (0 agy, 0 codex), degrades cleanly (exit 3)
+    // never burns fallback models (0 agy, 0 codex), ends with exit 2: no source is left to report
     {
         let b = Bench::new("burn-guard-stop");
         b.profile(

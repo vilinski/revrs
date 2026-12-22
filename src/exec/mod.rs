@@ -90,6 +90,14 @@ impl RunResult {
         self.sandbox_refused && !self.rate_limited && !self.idle_timed_out
     }
 
+    /// Records a usage limit that the CLI reported as `msg`, with its reset time when `msg` names one.
+    fn limited(&mut self, msg: String, sink: Sink<'_>) {
+        self.rate_limited = true;
+        self.rate_limit_reset_at = crate::check::parse_reset_at(&msg);
+        self.rate_limit = msg.clone();
+        sink(EvKind::RateLimit, msg);
+    }
+
     /// Check for a late process error after charging any usage already received.
     pub fn checked(self) -> Result<Self, String> {
         match self.failure {
@@ -97,6 +105,12 @@ impl RunResult {
             None => Ok(self),
         }
     }
+}
+
+/// Lowercases text for pattern matching and folds typographic apostrophes to ASCII: codex prints
+/// "You’ve hit your usage limit" with U+2019, which a pattern written with `'` never matches.
+fn plain(s: &str) -> String {
+    s.to_lowercase().replace(['’', '\u{2018}'], "'")
 }
 
 pub trait Runner: Send + Sync {

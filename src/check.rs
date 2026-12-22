@@ -8,7 +8,7 @@ use crate::exec::Opts;
 use crate::exec::proc::{self, Lines, Live, Spec};
 use crate::prompt::Runner;
 use crate::util::Cancel;
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -40,6 +40,13 @@ pub struct Limit {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+impl Limit {
+    /// The group in an `agy` window such as `Gemini Models, weekly`.
+    fn agy_group_name(&self) -> &str {
+        self.window.split_once(", ").map_or(&self.window, |(group, _)| group)
+    }
+}
+
 /// Model family buckets reported by `agy usage --json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgyGroup {
@@ -60,14 +67,7 @@ pub fn agy_model_group(model: &str) -> AgyGroup {
     }
     let is_o_series =
         ["o1", "o3", "o4"].iter().any(|p| m.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.', '_'])));
-    if is_o_series
-        || m.contains("claude")
-        || m.contains("gpt")
-        || m.contains("opus")
-        || m.contains("sonnet")
-        || m.contains("haiku")
-        || m.contains("fable")
-    {
+    if is_o_series || m.contains("claude") || m.contains("gpt") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
         return AgyGroup::ClaudeGpt;
     }
     AgyGroup::Unknown
@@ -75,7 +75,7 @@ pub fn agy_model_group(model: &str) -> AgyGroup {
 
 /// Maps a group name from `agy usage --json` (such as `"Gemini Models"` or `"Claude and GPT models"`)
 /// to its [`AgyGroup`].
-pub fn agy_usage_group(name: &str) -> AgyGroup {
+fn agy_usage_group(name: &str) -> AgyGroup {
     let n = name.trim().to_ascii_lowercase();
     if n.contains("gemini") {
         AgyGroup::Gemini
@@ -91,6 +91,9 @@ pub fn is_agy_third_party(runner: &Runner) -> bool {
     runner.executor == "agy" && agy_model_group(&runner.model) == AgyGroup::ClaudeGpt
 }
 
+/// The Claude model families that can have a weekly window of their own, beside the one for all models.
+const CLAUDE_FAMILIES: [&str; 2] = ["opus", "sonnet"];
+
 /// Stable quota-group label for a runner, used for preflight reporting and mid-run fallback tracking.
 pub fn quota_group(runner: &Runner) -> String {
     match runner.executor.as_str() {
@@ -101,7 +104,7 @@ pub fn quota_group(runner: &Runner) -> String {
         },
         "claude" => {
             let m = runner.model.trim().to_ascii_lowercase();
-            if m.contains("fable") { "claude/fable".into() } else { "claude".into() }
+            CLAUDE_FAMILIES.iter().find(|f| m.contains(*f)).map_or_else(|| "claude".into(), |f| format!("claude/{f}"))
         }
         "opencode" => match runner.model.split_once('/') {
             Some((provider, _)) if !provider.is_empty() => format!("opencode/{provider}"),
@@ -146,14 +149,13 @@ fn max_used_for_group(group: &str, statuses: &[Status]) -> Option<f64> {
     let executor = group.split('/').next().unwrap_or(group);
     let st = statuses.iter().find(|s| s.executor == executor)?;
     let relevant = st.limits.iter().filter(|l| match group {
-        "agy/gemini" => agy_usage_group(l.window.split_once(", ").map(|(g, _)| g).unwrap_or(&l.window)) == AgyGroup::Gemini,
-        "agy/claude-gpt" => agy_usage_group(l.window.split_once(", ").map(|(g, _)| g).unwrap_or(&l.window)) == AgyGroup::ClaudeGpt,
-        "claude" => match l.window.split_once('(') {
-            Some((_, scope)) => scope.starts_with("all models"),
-            None => true,
-        },
-        "claude/fable" => match l.window.split_once('(') {
-            Some((_, scope)) => scope.starts_with("all models") || scope.to_ascii_lowercase().contains("fable"),
+        "agy/gemini" => agy_usage_group(l.agy_group_name()) == AgyGroup::Gemini,
+        "agy/claude-gpt" => agy_usage_group(l.agy_group_name()) == AgyGroup::ClaudeGpt,
+        _ if executor == "claude" => match l.window.split_once('(') {
+            Some((_, scope)) => {
+                let family = group.split_once('/').map(|(_, family)| family);
+                scope.starts_with("all models") || family.is_some_and(|f| scope.to_ascii_lowercase().contains(f))
+            }
             None => true,
         },
         _ => true,
@@ -358,7 +360,7 @@ fn exhausted(limits: &[Limit], threshold: f64, counts: impl Fn(&Limit) -> bool) 
 }
 
 /// Extracts a relative reset duration such as `"Resets in 4h53m3s."` or `"try again in 30s"`.
-pub fn parse_reset_in(msg: &str) -> Option<Duration> {
+fn parse_reset_in(msg: &str) -> Option<Duration> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"(?i)\b(?:resets?|try again)\s+in\s+((?:\d+(?:\.\d+)?(?:ms|us|ns|h|m|s))+)").unwrap());
     let cap = re.captures(msg)?;
@@ -408,49 +410,15 @@ pub fn parse_reset_at(msg: &str) -> Option<DateTime<Utc>> {
     let claude_re =
         CLAUDE_RE.get_or_init(|| Regex::new(r"(?i)\b([A-Z][a-z]{2})\s+(\d{1,2})\s+at\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b").unwrap());
     if let Some(cap) = claude_re.captures(msg) {
-        let month = match cap[1].to_ascii_lowercase().as_str() {
-            "jan" => 1,
-            "feb" => 2,
-            "mar" => 3,
-            "apr" => 4,
-            "may" => 5,
-            "jun" => 6,
-            "jul" => 7,
-            "aug" => 8,
-            "sep" => 9,
-            "oct" => 10,
-            "nov" => 11,
-            "dec" => 12,
-            _ => return None,
+        let time = format!("{}:{} {}", &cap[3], cap.get(4).map_or("00", |m| m.as_str()), &cap[5]);
+        let now = Local::now();
+        let at = |year: i32| {
+            let text = format!("{} {} {year} {time}", &cap[1], &cap[2]);
+            let naive = NaiveDateTime::parse_from_str(&text, "%b %d %Y %I:%M %p").ok()?;
+            Local.from_local_datetime(&naive).earliest()
         };
-        let day: u32 = cap[2].parse().ok()?;
-        let hour12: u32 = cap[3].parse().ok()?;
-        if !(1..=12).contains(&hour12) {
-            return None;
-        }
-        let minute: u32 = cap.get(4).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        let pm = cap[5].eq_ignore_ascii_case("pm");
-        let hour24 = match (hour12, pm) {
-            (12, false) => 0,
-            (12, true) => 12,
-            (h, true) => h + 12,
-            (h, false) => h,
-        };
-        let time = NaiveTime::from_hms_opt(hour24, minute, 0)?;
-        let now_local = Local::now();
-        let mut year = now_local.year();
-        let make = |y: i32| {
-            let date = NaiveDate::from_ymd_opt(y, month, day)?;
-            Local.from_local_datetime(&date.and_time(time)).earliest()
-        };
-        let dt = match make(year) {
-            Some(dt) if dt + chrono::Duration::hours(1) >= now_local => dt,
-            _ => {
-                year += 1;
-                make(year)?
-            }
-        };
-        return Some(dt.to_utc());
+        let this_year = at(now.year()).filter(|dt| *dt + chrono::Duration::hours(1) >= now);
+        return this_year.or_else(|| at(now.year() + 1)).map(|dt| dt.to_utc());
     }
     None
 }
@@ -478,7 +446,7 @@ fn claude_limits(out: &str) -> Vec<Limit> {
         .collect()
 }
 
-/// A window for one model, such as `week (Fable)`, stops only a review that names that model.
+/// A window for one model, such as `week (Opus)`, stops only a review that names that model.
 fn claude_hit<'a>(limits: &'a [Limit], models: &[&str], threshold: f64) -> Option<&'a Limit> {
     exhausted(limits, threshold, |l| match l.window.split_once('(') {
         Some((_, scope)) if !scope.starts_with("all models") => {
@@ -519,13 +487,8 @@ fn codex_hit(limits: &[Limit], stopped: bool, paid: bool, threshold: f64) -> Opt
 }
 
 fn codex_blocked(limits: &[Limit], stopped: bool, paid: bool, threshold: f64) -> Option<String> {
-    if paid {
-        return None;
-    }
-    if stopped {
-        return Some(codex_hit(limits, true, false, threshold).map_or("usage limit reached".into(), |l| reached(l, threshold)));
-    }
-    codex_hit(limits, false, false, threshold).map(|l| reached(l, threshold))
+    let hit = codex_hit(limits, stopped, paid, threshold).map(|l| reached(l, threshold));
+    hit.or_else(|| (stopped && !paid).then(|| "usage limit reached".into()))
 }
 
 fn codex_limits(out: &str, threshold: f64) -> (Vec<Limit>, bool, bool, Option<String>) {
@@ -582,39 +545,20 @@ fn agy_limits(out: &str, models: &[&str], threshold: f64) -> (Vec<Limit>, Option
 fn agy_hits<'a>(limits: &'a [Limit], models: &[&str], threshold: f64) -> Vec<&'a Limit> {
     let mut grouped: Vec<(&str, Vec<&Limit>)> = Vec::new();
     for l in limits {
-        let group_name = l.window.split_once(", ").map(|(g, _)| g).unwrap_or(l.window.as_str());
+        let group_name = l.agy_group_name();
         if let Some((_, list)) = grouped.iter_mut().find(|(name, _)| *name == group_name) {
             list.push(l);
         } else {
             grouped.push((group_name, vec![l]));
         }
     }
-    if grouped.is_empty() {
-        return vec![];
-    }
-    let mut relevant = vec![false; grouped.len()];
-    if models.is_empty() {
-        relevant.fill(true);
-    } else {
-        for m in models {
-            let want = agy_model_group(m);
-            let mut matched_any = false;
-            if want != AgyGroup::Unknown {
-                for (idx, (name, _)) in grouped.iter().enumerate() {
-                    if agy_usage_group(name) == want {
-                        relevant[idx] = true;
-                        matched_any = true;
-                    }
-                }
-            }
-            if !matched_any {
-                relevant.fill(true);
-            }
-        }
-    }
+    // a model of an unknown family, or of one that has no group here, counts against every group
+    let wanted: Vec<AgyGroup> = models.iter().map(|m| agy_model_group(m)).collect();
+    let has_group = |family: &AgyGroup| grouped.iter().any(|(name, _)| agy_usage_group(name) == *family);
+    let every_group = wanted.is_empty() || wanted.iter().any(|w| *w == AgyGroup::Unknown || !has_group(w));
     let mut hits = Vec::new();
-    for ((_, list), check) in grouped.into_iter().zip(relevant) {
-        if !check {
+    for (name, list) in grouped {
+        if !every_group && !wanted.contains(&agy_usage_group(name)) {
             continue;
         }
         let hit: Vec<&Limit> = list.into_iter().filter(|l| l.used_percent >= threshold).collect();
@@ -626,11 +570,8 @@ fn agy_hits<'a>(limits: &'a [Limit], models: &[&str], threshold: f64) -> Vec<&'a
             .filter(|l| l.resets_at.is_some())
             .max_by_key(|l| l.resets_at)
             .or_else(|| hit.iter().find(|l| !l.resets.is_empty()))
-            .or(hit.first())
-            .copied();
-        if let Some(chosen) = chosen {
-            hits.push(chosen);
-        }
+            .or(hit.first());
+        hits.extend(chosen.copied());
     }
     hits
 }
@@ -668,7 +609,7 @@ mod tests {
             "You are currently using your subscription\n\n\
              Current session: 49% used · 27m of 5h · resets Dec 18 at 12:50am (Europe/Berlin)\n\
              Current week (all models): 100% used · day 3 of 7 · resets Dec 22 at 4pm (Europe/Berlin)\n\
-             Current week (Fable): 43% used\n\n  64%  Run fewer sessions at once",
+             Current week (Opus): 43% used\n\n  64%  Run fewer sessions at once",
         );
         assert_eq!(limits.len(), 3, "{limits:?}");
         assert_eq!(limits[0].window, "session");
@@ -689,13 +630,24 @@ mod tests {
 
     #[test]
     fn a_window_of_one_model_stops_only_that_model() {
-        let limits = usage("Current session: 10% used\nCurrent week (all models): 70% used\nCurrent week (Fable): 100% used");
+        let limits = usage("Current session: 10% used\nCurrent week (all models): 70% used\nCurrent week (Opus): 100% used");
         assert_eq!(claude_blocked(&limits, &["sonnet", ""], 100.0), None);
-        assert!(claude_blocked(&limits, &["sonnet", "claude-fable-5-2"], 100.0).unwrap().contains("Fable"));
+        assert!(claude_blocked(&limits, &["sonnet", "claude-opus-5-6"], 100.0).unwrap().contains("Opus"));
         assert!(claude_blocked(&usage("Current week (Sonnet only): 100% used"), &["sonnet"], 100.0).is_some());
         // a window that says when it resets is the one quoted
-        let limits = usage("Current session: 100% used · resets Dec 18 at 12:50am\nCurrent week (Fable): 100% used");
-        assert_eq!(claude_blocked(&limits, &["fable"], 100.0).unwrap(), "usage limit reached (session), resets Dec 18 at 12:50am");
+        let limits = usage("Current session: 100% used · resets Dec 18 at 12:50am\nCurrent week (Opus): 100% used");
+        assert_eq!(claude_blocked(&limits, &["opus"], 100.0).unwrap(), "usage limit reached (session), resets Dec 18 at 12:50am");
+    }
+
+    #[test]
+    fn a_family_with_its_own_window_is_its_own_quota_group() {
+        let group = |model: &str| quota_group(&Runner { executor: "claude".into(), model: model.into(), ..Default::default() });
+        assert_eq!((group("sonnet"), group("claude-sonnet-5-6")), ("claude/sonnet".into(), "claude/sonnet".into()));
+        assert_eq!((group("claude-opus-5-6"), group("opus"), group("")), ("claude/opus".into(), "claude/opus".into(), "claude".into()));
+        let limits = usage("Current session: 10% used\nCurrent week (all models): 70% used\nCurrent week (Sonnet only): 100% used");
+        let said = [Status { executor: "claude".into(), limits, ..Default::default() }];
+        assert_eq!(max_used_for_group("claude/sonnet", &said), Some(100.0));
+        assert_eq!((max_used_for_group("claude", &said), max_used_for_group("claude/opus", &said)), (Some(70.0), Some(70.0)));
     }
 
     #[test]

@@ -12,7 +12,7 @@ mod verify;
 
 use crate::archive::Archive;
 use crate::exec::{EvKind, Fleet};
-use crate::finding::{Finding, Report, Scope, StageRun};
+use crate::finding::{Finding, Report, Scope, Stage, StageRun};
 use crate::prompt::{AgentSpec, Compose, Profile, Set};
 use crate::task;
 use crate::util::Cancel;
@@ -200,8 +200,11 @@ impl Ctx<'_> {
         self.emit(Event::new(kind, agent, text));
     }
 
-    fn schema_suffix(&self, executor: &str, stage: crate::finding::Stage) -> String {
-        crate::exec::appended(executor, Some(crate::finding::schema(stage)), self.cfg.narrate)
+    /// Archives a prompt post-substitution, exactly the bytes the process receives, the executor's own
+    /// appended contract included: a reflection agent cannot judge a lens it cannot read.
+    fn save_prompt(&self, path: &str, text: &str, executor: &str, stage: Stage) {
+        let contract = crate::exec::appended(executor, Some(crate::finding::schema(stage)), self.cfg.narrate);
+        self.save(path, format!("{text}{contract}").as_bytes());
     }
 }
 
@@ -279,17 +282,17 @@ pub fn run(cfg: &Config<'_>, tx: Sender<Event>) -> Result<Report, String> {
         err: Mutex::new(log.as_ref().err().cloned()),
         log: Mutex::new(log.ok()),
         stagger: Stagger::new(cfg.stagger_delay, cfg.max_parallel),
-        quota: limit::QuotaGuard::new(
-            cfg.on_limit,
-            cfg.max_wait,
-            cfg.preflight_wait,
-            cfg.quota_threshold,
-            cfg.fallback_candidates.clone(),
-            cfg.allowed_executors.clone(),
-            cfg.no_check,
-            cfg.workdir.clone(),
-            cfg.preserve_api_key,
-        ),
+        quota: limit::QuotaGuard::new(limit::Settings {
+            policy: cfg.on_limit,
+            max_wait: cfg.max_wait,
+            preflight_wait: cfg.preflight_wait,
+            threshold: cfg.quota_threshold,
+            profile_candidates: cfg.fallback_candidates.clone(),
+            allowed_executors: cfg.allowed_executors.clone(),
+            no_check: cfg.no_check,
+            workdir: cfg.workdir.clone(),
+            preserve_api_key: cfg.preserve_api_key,
+        }),
     };
     let out = stages(&ctx);
     if let Some(f) = ctx.log.lock().unwrap().as_mut() {

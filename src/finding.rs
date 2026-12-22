@@ -273,6 +273,10 @@ pub struct StageRun {
 }
 
 impl StageRun {
+    pub fn on(runner: &crate::prompt::Runner) -> Self {
+        StageRun { executor: runner.executor.clone(), model: runner.model.clone(), effort: runner.effort.clone(), ..Default::default() }
+    }
+
     /// Count all billed work, including a failed attempt that returned partial usage.
     pub fn record_attempt(&mut self, result: &Result<crate::exec::RunResult, String>) {
         self.cost.attempt(result);
@@ -280,6 +284,14 @@ impl StageRun {
             self.tokens += run.tokens;
             self.usage.add(run.usage);
         }
+    }
+
+    /// Puts the stage on `next` after a usage limit, and says so in its note.
+    pub fn moved_to(&mut self, next: &crate::prompt::Runner) {
+        self.executor = next.executor.clone();
+        self.model = next.model.clone();
+        self.effort = next.effort.clone();
+        self.note = format!("fallback: {next}");
     }
 }
 

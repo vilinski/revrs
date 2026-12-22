@@ -244,47 +244,36 @@ impl Profile {
     ///
     /// Preserves agent names, lenses, and existing `moved_from` provenance.
     pub fn reroute(&self, reason: &str, keep: impl Fn(&Runner) -> bool) -> Result<(Profile, Vec<String>), String> {
-        let default_target = self.fallback_candidates(&keep).into_iter().next();
-        let need_default = !keep(&self.runner) || self.stages.values().any(|r| !keep(r));
-        if need_default && default_target.is_none() {
-            return Err(format!("profile {}: no healthy fallback runner available", self.name));
-        }
+        let default = self.fallback_candidates(&keep).into_iter().next();
+        let target = || default.clone().ok_or_else(|| format!("profile {}: no healthy fallback runner available", self.name));
         let mut p = self.clone();
         let mut stages = Vec::new();
         for s in STAGES {
             let current = self.stages.get(s).unwrap_or(&self.runner);
             if !keep(current) {
-                let target =
-                    default_target.as_ref().ok_or_else(|| format!("profile {}: no healthy fallback runner available", self.name))?;
-                stages.push(format!("stage {s}: {current} {reason}, runs on {target}"));
+                stages.push(format!("stage {s}: {current} {reason}, runs on {}", target()?));
             }
         }
         if !keep(&p.runner) {
-            let target = default_target.clone().unwrap();
+            let from = std::mem::replace(&mut p.runner, target()?);
             if p.moved_from.is_empty() {
-                p.moved_from = p.runner.to_string();
+                p.moved_from = from.to_string();
             }
             p.moved_reason = reason.to_string();
-            p.runner = target;
-        }
-        for a in &mut p.agents {
-            if !keep(&a.runner) {
-                let target = a
-                    .fallbacks
-                    .iter()
-                    .find(|r| keep(r))
-                    .cloned()
-                    .or_else(|| default_target.clone())
-                    .ok_or_else(|| format!("profile {}: no healthy fallback runner available for agent {}", self.name, a.name))?;
-                if a.moved_from.is_empty() {
-                    a.moved_from = a.runner.to_string();
-                }
-                a.moved_reason = reason.to_string();
-                a.runner = target;
-            }
         }
         for r in p.stages.values_mut().filter(|r| !keep(r)) {
-            *r = default_target.clone().unwrap();
+            *r = target()?;
+        }
+        for a in p.agents.iter_mut().filter(|a| !keep(&a.runner)) {
+            let to = match a.fallbacks.iter().find(|r| keep(r)) {
+                Some(own) => own.clone(),
+                None => target().map_err(|e| format!("{e} for agent {}", a.name))?,
+            };
+            let from = std::mem::replace(&mut a.runner, to);
+            if a.moved_from.is_empty() {
+                a.moved_from = from.to_string();
+            }
+            a.moved_reason = reason.to_string();
         }
         Ok((p, stages))
     }
@@ -578,7 +567,7 @@ fn yaml<T: for<'de> Deserialize<'de> + Default>(meta: &str) -> Result<T, String>
     Ok(v.unwrap_or_default())
 }
 
-fn parse_models(who: &str, single: &str, list: &[String], inherit: Option<&Runner>) -> Result<(Runner, Vec<Runner>), String> {
+fn parse_models(who: &str, single: &str, list: &[String], inherit: &Runner) -> Result<(Runner, Vec<Runner>), String> {
     if !single.trim().is_empty() && !list.is_empty() {
         return Err(format!("{who}: has both model and models; keep one"));
     }
@@ -592,26 +581,12 @@ fn parse_models(who: &str, single: &str, list: &[String], inherit: Option<&Runne
             parsed.push(run);
         }
         let mut iter = parsed.into_iter();
-        let first = iter.next().unwrap();
-        let primary = match inherit {
-            Some(base) => first.or(base),
-            None => first,
-        };
+        let primary = iter.next().unwrap().or(inherit);
         let fallbacks = iter.map(|r| r.or(&primary)).collect();
         return Ok((primary, fallbacks));
     }
     let run = Runner::parse(single).map_err(|e| format!("{who}: {e}"))?;
-    let primary = match inherit {
-        Some(base) => run.or(base),
-        None => {
-            let mut r = run;
-            if r.executor.is_empty() {
-                r.executor = "claude".into();
-            }
-            r
-        }
-    };
-    Ok((primary, vec![]))
+    Ok((run.or(inherit), vec![]))
 }
 
 fn parse_profile(name: &str, meta: &str, body: String) -> Result<Option<Profile>, String> {
@@ -619,10 +594,11 @@ fn parse_profile(name: &str, meta: &str, body: String) -> Result<Option<Profile>
     if fm.disabled {
         return Ok(None);
     }
-    let (base, fallbacks) = parse_models(&format!("profile {name}"), &fm.model, &fm.models, None)?;
+    let builtin = Runner { executor: "claude".into(), ..Default::default() };
+    let (base, fallbacks) = parse_models(&format!("profile {name}"), &fm.model, &fm.models, &builtin)?;
     let mut agents = Vec::new();
     for a in fm.agents {
-        let (runner, agent_fallbacks) = parse_models(&format!("profile {name}: agent {}", a.name), &a.model, &a.models, Some(&base))?;
+        let (runner, agent_fallbacks) = parse_models(&format!("profile {name}: agent {}", a.name), &a.model, &a.models, &base)?;
         agents.push(AgentSpec { name: a.name, lenses: a.lenses, runner, fallbacks: agent_fallbacks, ..Default::default() });
     }
     let mut stages = BTreeMap::new();

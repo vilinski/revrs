@@ -3,7 +3,7 @@
 //! the session rollout file — the only place codex writes anything while it works.
 
 use super::proc::{self, Live, Spec};
-use super::{EvKind, Opts, Request, RunResult, Runner, Sink, output_contract};
+use super::{EvKind, Opts, Request, RunResult, Runner, Sink, output_contract, plain};
 use crate::util::{clamp, flatten, json_answer};
 use regex::Regex;
 use serde_json::Value;
@@ -173,23 +173,15 @@ fn classify(res: &mut RunResult, diag: &str, sink: Sink<'_>) -> Result<(), Strin
         return Err(format!("codex transient failure: {p}"));
     }
     if let Some(p) = hit(&LIMIT_PATTERNS) {
-        res.rate_limited = true;
         // the diagnostic, when it is the one that matched, says what the pattern cannot: when the limit resets
-        res.rate_limit = if plain_diag.contains(p) { diag.to_string() } else { p.to_string() };
-        res.rate_limit_reset_at = crate::check::parse_reset_at(&res.rate_limit);
-        sink(EvKind::RateLimit, res.rate_limit.clone());
+        let msg = if plain_diag.contains(p) { diag.to_string() } else { p.to_string() };
+        res.limited(msg, sink);
         return Ok(());
     }
     if !diag.is_empty() && !res.idle_timed_out {
         return Err(format!("codex failed: {diag}"));
     }
     Ok(())
-}
-
-/// Lowercases text for pattern matching and folds typographic apostrophes to ASCII: codex prints
-/// "You’ve hit your usage limit" with U+2019, which a pattern written with `'` never matches.
-fn plain(s: &str) -> String {
-    s.to_lowercase().replace(['’', '\u{2018}'], "'")
 }
 
 /// One run's stderr, filtered down to what is worth keeping. Per-run state, never a field on `Codex`,

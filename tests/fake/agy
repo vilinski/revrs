@@ -19,11 +19,12 @@ if args == ["usage", "--json"]:
     def rem(env_key, default_used):
         used = 0.0 if cleared else float(os.environ.get(env_key, default_used))
         return max(0.0, min(1.0, 1.0 - used / 100.0))
-    offset = os.environ.get("FAKE_AGY_RESET_OFFSET_SECS")
-    if offset:
-        ts = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=float(offset))).strftime("%Y-%m-%dT%H:%M:%SZ")
-    else:
-        ts = "2026-12-20T16:26:00Z"
+    def reset_in(seconds):
+        at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=seconds)
+        return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # always ahead of the clock: a fixed date passes one day, and an exhausted window then looks reset
+    week = reset_in(4 * 24 * 3600)
+    ts = reset_in(float(os.environ.get("FAKE_AGY_RESET_OFFSET_SECS") or 4 * 3600))
     payload = {
         "command": {
             "data": {
@@ -31,14 +32,14 @@ if args == ["usage", "--json"]:
                     {
                         "name": "Gemini Models",
                         "buckets": [
-                            {"window": "weekly", "remaining_fraction": rem("FAKE_AGY_GEMINI_WEEK", "30"), "reset_time": "2026-12-26T12:30:00Z"},
+                            {"window": "weekly", "remaining_fraction": rem("FAKE_AGY_GEMINI_WEEK", "30"), "reset_time": week},
                             {"window": "5h", "remaining_fraction": rem("FAKE_AGY_GEMINI_5H", "0"), "reset_time": ts},
                         ],
                     },
                     {
                         "name": "Claude and GPT models",
                         "buckets": [
-                            {"window": "weekly", "remaining_fraction": rem("FAKE_AGY_CLAUDE_WEEK", "0"), "reset_time": "2026-12-26T12:30:00Z"},
+                            {"window": "weekly", "remaining_fraction": rem("FAKE_AGY_CLAUDE_WEEK", "0"), "reset_time": week},
                             {"window": "5h", "remaining_fraction": rem("FAKE_AGY_CLAUDE_5H", "0"), "reset_time": ts},
                         ],
                     },
@@ -94,14 +95,16 @@ if limit_match and (limit_match == "all" or limit_match.lower() in model.lower()
 
 if should_limit:
     reset_in = os.environ.get("FAKE_AGY_RESET_IN", "4h53m3s")
-    emit({
-        "event": "result",
-        "result": {
-            "status": "ERROR",
-            "error": f"5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in {reset_in}.",
-            "structured_output": None,
-        },
-    })
+    error = f"5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in {reset_in}."
+    individual = os.environ.get("FAKE_AGY_INDIVIDUAL_QUOTA", "")
+    if individual:
+        # as recorded from agy 1.6.0: the result event and stderr carry the same message
+        error = f"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in {reset_in}."
+        detail = {"short_error": f"RESOURCE_EXHAUSTED (code 429): {error}", "status": "RESOURCE_EXHAUSTED", "error_code": 429}
+        print(f"error: {error}\nAGY_ERROR: {json.dumps(detail)}", file=sys.stderr, flush=True)
+    # "stderr": the process ends before it writes the result event
+    if individual != "stderr":
+        emit({"event": "result", "result": {"status": "ERROR", "error": error, "structured_output": None}})
     sys.exit(3)
 
 emit({"event": "init", "init": {"model": model or "gemini-4-neon"}})
