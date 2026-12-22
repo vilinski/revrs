@@ -207,15 +207,7 @@ If identity checks fail, investigate the change and run a fresh review with the 
 - **Otherwise a person is there:** ask before you rerun. The choices are `--only <kept executors>` now,
   the partial review as it is, or a wait until the reset time.
 
-Run every later round without `--only`: the check before each review sees the limit and moves the work again, and
-the executor comes back by itself after its reset. There are two exceptions. For an untrusted change, keep the
-`--only` that leaves out `agy` (section 1). Under `on-limit = fail` or `wait` (flag or config), or `--no-check`,
-nothing moves before the review starts: keep the same `--only` until the reset time, or for the rest of this session
-when the reason gives none; a later session then finds the limit in the task's newest round that started the limited
-executor, not simply the last round: in that round's `findings.json`, `sources.agents[]` carries `degraded`,
-`executor` and `reason`, and an agent with `moved_from` was rerouted by `--only` or an automatic preflight/mid-run
-quota fallback.
-Skip entries with `reused_from` when you check which executors ran.
+`--only` from a limit rerun is for that round only.
 
 When the limited executors are the only ones the profile has, `--only` has nothing to move to and exits
 `2`: report the limit and its reset time.
