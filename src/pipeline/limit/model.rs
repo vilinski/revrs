@@ -164,6 +164,15 @@ impl Review {
                 self.moved(w, i, index_of(&next));
             }
             w.agents[i].attempts = Attempts::new(&runner(w.agents[i].active));
+        } else {
+            let active = w.agents[i].active;
+            if self.with_quota(w, |q| q.reset_is_ahead(&runner(active))) {
+                self.recover(w, i, None);
+                return true;
+            }
+            if w.known.contains_key(&active) {
+                w.broke.get_or_insert(WAITS_IT_OUT);
+            }
         }
         w.agents[i].phase = Phase::Running;
         w.agents[i].runs += 1;
@@ -196,6 +205,12 @@ impl Review {
                 w.unknown.insert(active);
             }
         }
+        self.recover(w, i, reset);
+    }
+
+    /// One pass of the loop in [`Recoverer::recover`]. The agent holds a slot.
+    fn recover(&self, w: &mut World, i: usize, reset: Option<u64>) {
+        let active = w.agents[i].active;
         let reset_at = reset.map(|d| self.now.utc + Duration::from_millis(d));
         let mut attempts = w.agents[i].attempts.clone();
         let recovery = self.with_quota(w, |q| attempts.next(q, &runner(active), &[], reset_at, &Cancel::new()));
@@ -204,6 +219,7 @@ impl Review {
         match recovery {
             Recovery::Fallback(next) => {
                 self.moved(w, i, index_of(&next));
+                w.agents[i].phase = Phase::Running;
                 w.agents[i].runs += 1;
             }
             Recovery::Wait { runner, wait } => {
@@ -250,6 +266,7 @@ impl Review {
 const FALLBACK_IS_FREE: &str = "a fallback never goes to a group with a known limit";
 const POLICY_HOLDS: &str = "an agent only switches or waits when --on-limit lets it";
 const LEAVES_ONLY_A_LIMIT: &str = "an agent starts elsewhere only while its own group is limited";
+const WAITS_IT_OUT: &str = "after a wait an agent starts only when no limit of its group is known";
 const GIVES_UP_LAST: &str = "an agent gives up only when no candidate is free";
 
 fn runner(i: usize) -> Runner {
@@ -383,6 +400,7 @@ impl Model for Review {
             Property::always(FALLBACK_IS_FREE, |_, w: &World| w.broke != Some(FALLBACK_IS_FREE)),
             Property::always(POLICY_HOLDS, |_, w: &World| w.broke != Some(POLICY_HOLDS)),
             Property::always(LEAVES_ONLY_A_LIMIT, |_, w: &World| w.broke != Some(LEAVES_ONLY_A_LIMIT)),
+            Property::always(WAITS_IT_OUT, |_, w: &World| w.broke != Some(WAITS_IT_OUT)),
             Property::always(GIVES_UP_LAST, |_, w: &World| w.broke != Some(GIVES_UP_LAST)),
             Property::always("agents together wait no longer than --max-wait", |m: &Review, w: &World| w.slept <= m.max_wait),
             Property::always("waits that overlap count once", |m: &Review, w: &World| {

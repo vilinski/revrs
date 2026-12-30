@@ -194,6 +194,13 @@ impl QuotaGuard {
         });
     }
 
+    /// Whether the quota group of `runner` has a limit with a known reset that is still to come. A limit
+    /// without one never expires by itself, so it says nothing about the present.
+    fn reset_is_ahead(&self, runner: &Runner) -> bool {
+        let st = self.state.lock().unwrap();
+        st.exhausted.get(&quota_group(runner)).copied().flatten().is_some_and(|t| t > (self.clock)().utc)
+    }
+
     fn is_exhausted(&self, group: &str) -> bool {
         self.state.lock().unwrap().exhausted.contains_key(group)
     }
@@ -362,44 +369,55 @@ impl<'a> Recoverer<'a> {
     pub fn recover(&mut self, active: &mut Runner, fault: Fault, mut switched: impl FnMut(&Runner, &Runner)) -> Result<(), String> {
         let (ctx, cancel) = (self.ctx, &self.ctx.cfg.cancel);
         let note = |text: String| ctx.emit(Event::new(K_NOTE, self.who, text));
-        let recovery = if cancel.is_set() {
-            Recovery::GiveUp(None)
-        } else {
-            self.attempts.next(&ctx.quota, active, self.fallbacks, fault.reset_at, cancel)
+        let mut reset_at = fault.reset_at;
+        // where the work goes on; `active` stays the runner of the last launch until the next one is certain
+        let mut target = active.clone();
+        let next = loop {
+            let recovery = if cancel.is_set() {
+                Recovery::GiveUp(None)
+            } else {
+                self.attempts.next(&ctx.quota, &target, self.fallbacks, reset_at, cancel)
+            };
+            // The limit is on record now, so followers see it in `resolve_initial`. Only the leader of the
+            // find stage can still have the gate closed; for every other caller this changes nothing.
+            ctx.stagger.leader_started();
+            match recovery {
+                Recovery::Fallback(next) => {
+                    note(format!("{target} rate limited, falling back to {next}"));
+                    break next;
+                }
+                Recovery::Wait { runner: next, wait } => {
+                    self.release();
+                    note(format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)));
+                    let heartbeat = |left| note(format!("still waiting for quota reset ({} left)", fmt_duration(left)));
+                    if !ctx.quota.wait(wait, cancel, heartbeat) {
+                        return Err(format!("wait for quota reset: {}", cancel.cause()));
+                    }
+                    ctx.quota.clear_group(&next, Utc::now());
+                    if self.holds_slot {
+                        // any index but the leader's
+                        ctx.stagger.acquire(1, cancel)?;
+                    }
+                    if !ctx.quota.reset_is_ahead(&next) {
+                        break next;
+                    }
+                    // Another agent met a limit of this group in the meantime. Its reset is on record, and
+                    // a start before it would only be refused, so decide again without a launch.
+                    target = next;
+                    reset_at = None;
+                }
+                Recovery::GiveUp(why) => {
+                    if let Some(why) = why {
+                        note(why);
+                    }
+                    self.release();
+                    return Err(fault.reason);
+                }
+            }
         };
-        // The limit is on record now, so followers see it in `resolve_initial`. Only the leader of the
-        // find stage can still have the gate closed; for every other caller this changes nothing.
-        ctx.stagger.leader_started();
-        match recovery {
-            Recovery::Fallback(next) => {
-                note(format!("{active} rate limited, falling back to {next}"));
-                switched(active, &next);
-                *active = next;
-            }
-            Recovery::Wait { runner: next, wait } => {
-                self.release();
-                note(format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)));
-                let heartbeat = |left| note(format!("still waiting for quota reset ({} left)", fmt_duration(left)));
-                if !ctx.quota.wait(wait, cancel, heartbeat) {
-                    return Err(format!("wait for quota reset: {}", cancel.cause()));
-                }
-                ctx.quota.clear_group(&next, Utc::now());
-                if next != *active {
-                    switched(active, &next);
-                    *active = next;
-                }
-                if self.holds_slot {
-                    // any index but the leader's
-                    ctx.stagger.acquire(1, cancel)?;
-                }
-            }
-            Recovery::GiveUp(why) => {
-                if let Some(why) = why {
-                    note(why);
-                }
-                self.release();
-                return Err(fault.reason);
-            }
+        if next != *active {
+            switched(active, &next);
+            *active = next;
         }
         Ok(())
     }
@@ -560,6 +578,15 @@ mod tests {
             }
             other => panic!("expected Wait on codex, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_a_known_reset_holds_back_an_agent_that_waited() {
+        let (g, claude) = (guard(OnLimit::Wait, 60, &[]), r("agy/claude-opus-5-6:high"));
+        g.mark_exhausted("agy/claude-gpt", None);
+        assert!(!g.reset_is_ahead(&claude));
+        g.mark_exhausted("agy/claude-gpt", Some(Utc::now() + chrono::Duration::seconds(30)));
+        assert!(g.reset_is_ahead(&claude));
     }
 
     #[test]
