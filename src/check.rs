@@ -367,16 +367,21 @@ fn parse_reset_in(msg: &str) -> Option<Duration> {
     crate::util::parse_duration(&cap[1]).ok()
 }
 
+/// `None` when the calendar does not reach that far.
+fn from_now(d: Duration) -> Option<DateTime<Utc>> {
+    Utc::now().checked_add_signed(chrono::Duration::from_std(d).ok()?)
+}
+
 /// Best-effort extraction of a reset UTC timestamp from a CLI rate-limit message or `Limit.resets`.
 pub fn parse_reset_at(msg: &str) -> Option<DateTime<Utc>> {
     if let Some(d) = parse_reset_in(msg) {
-        return chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd);
+        return from_now(d);
     }
     static IN_RE: OnceLock<Regex> = OnceLock::new();
     let in_re = IN_RE.get_or_init(|| Regex::new(r"(?i)^\s*in\s+((?:\d+(?:\.\d+)?(?:ms|us|ns|h|m|s))+)").unwrap());
     if let Some(cap) = in_re.captures(msg) {
         if let Ok(d) = crate::util::parse_duration(&cap[1]) {
-            return chrono::Duration::from_std(d).ok().map(|cd| Utc::now() + cd);
+            return from_now(d);
         }
     }
     static LOCAL_RE: OnceLock<Regex> = OnceLock::new();

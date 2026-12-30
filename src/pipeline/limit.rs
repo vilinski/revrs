@@ -19,6 +19,9 @@ const UNKNOWN_RESET_POLL: Duration = Duration::from_secs(60);
 const WAIT_HEARTBEAT: Duration = Duration::from_secs(300);
 /// Maximum consecutive wait-and-retry cycles per agent or stage.
 const MAX_WAIT_CYCLES: usize = 3;
+/// How often one agent or stage may start on the same quota group without a wait. The second start is
+/// for a group whose limit has reset since the first.
+const MAX_STARTS_PER_GROUP: usize = 2;
 
 /// Decision returned when an agent or stage hits a rate or usage limit.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +32,19 @@ pub enum Recovery {
     Wait { runner: Runner, wait: Duration },
     /// Stop trying to recover and let the caller degrade/fail; carries an optional explanation note.
     GiveUp(Option<String>),
+}
+
+/// One reading of both clocks: `utc` compares with reset times, `mono` measures how long a wait took.
+#[derive(Debug, Clone, Copy)]
+struct Now {
+    utc: DateTime<Utc>,
+    mono: Instant,
+}
+
+impl Now {
+    fn read() -> Self {
+        Now { utc: Utc::now(), mono: Instant::now() }
+    }
 }
 
 #[derive(Default)]
@@ -45,8 +61,8 @@ struct State {
 }
 
 impl State {
-    fn elapsed_waited(&self) -> Duration {
-        self.waited + self.wait_started.map(|t| t.elapsed()).unwrap_or_default()
+    fn elapsed_waited(&self, now: Instant) -> Duration {
+        self.waited + self.wait_started.map(|t| now.saturating_duration_since(t)).unwrap_or_default()
     }
 }
 
@@ -71,12 +87,14 @@ pub struct Settings {
 pub struct QuotaGuard {
     set: Settings,
     state: Mutex<State>,
+    /// [`Now::read`], except in the model, which moves time itself.
+    clock: Box<dyn Fn() -> Now + Send + Sync>,
 }
 
 impl QuotaGuard {
     pub fn new(set: Settings) -> Self {
         let state = Mutex::new(State { waited: set.preflight_wait, ..Default::default() });
-        Self { set, state }
+        Self { set, state, clock: Box::new(Now::read) }
     }
 
     /// Before starting an agent or stage, if its quota group is already known to be exhausted from
@@ -99,7 +117,7 @@ impl QuotaGuard {
         current: &Runner,
         extra_candidates: &[Runner],
         reset_at: Option<DateTime<Utc>>,
-        tried_groups: &[String],
+        spent_groups: &[String],
         waits_done: usize,
         cancel: &Cancel,
     ) -> Recovery {
@@ -107,11 +125,11 @@ impl QuotaGuard {
         let group = quota_group(current);
         // Ignore stale or clock-skewed reset timestamps in the past; otherwise prune_expired()
         // would immediately clear the group we just observed failing with a rate limit.
-        let reset_at = reset_at.filter(|t| *t > Utc::now());
+        let reset_at = reset_at.filter(|t| *t > (self.clock)().utc);
         self.mark_exhausted(&group, reset_at);
 
         if self.set.policy.allow_fallback() {
-            let mut excluded = tried_groups.to_vec();
+            let mut excluded = spent_groups.to_vec();
             if !excluded.contains(&group) {
                 excluded.push(group.clone());
             }
@@ -129,7 +147,7 @@ impl QuotaGuard {
 
         let remaining = self.remaining_wait_budget();
         let (target, chosen_reset) = self.pick_wait_target(current, extra_candidates, reset_at, remaining);
-        let wait = duration_until(chosen_reset);
+        let wait = wait_from((self.clock)().utc, chosen_reset);
         if self.set.max_wait.is_zero() || wait > remaining {
             return Recovery::GiveUp(Some(format!(
                 "quota reset in {} exceeds --max-wait {}",
@@ -143,7 +161,7 @@ impl QuotaGuard {
     /// Sleeps for `wait` while accounting overlapping parallel sleeps once against `max_wait`.
     /// Returns `false` if canceled before the wait finishes.
     pub fn wait(&self, wait: Duration, cancel: &Cancel, on_heartbeat: impl FnMut(Duration)) -> bool {
-        let _guard = WaitSlot::enter(&self.state);
+        let _guard = WaitSlot::enter(self);
         sleep_with_heartbeats(wait, cancel, on_heartbeat)
     }
 
@@ -164,7 +182,7 @@ impl QuotaGuard {
     }
 
     fn prune_expired(&self) {
-        let now = Utc::now();
+        let now = (self.clock)().utc;
         let mut st = self.state.lock().unwrap();
         let State { exhausted, checked, .. } = &mut *st;
         exhausted.retain(|group, reset_at| {
@@ -181,7 +199,7 @@ impl QuotaGuard {
     }
 
     fn mark_exhausted(&self, group: &str, reset_at: Option<DateTime<Utc>>) {
-        let now = Utc::now();
+        let now = (self.clock)().utc;
         let mut st = self.state.lock().unwrap();
         let entry = st.exhausted.entry(group.to_string()).or_insert(None);
         match (*entry, reset_at) {
@@ -192,7 +210,8 @@ impl QuotaGuard {
     }
 
     fn remaining_wait_budget(&self) -> Duration {
-        self.set.max_wait.saturating_sub(self.state.lock().unwrap().elapsed_waited())
+        let st = self.state.lock().unwrap();
+        self.set.max_wait.saturating_sub(st.elapsed_waited((self.clock)().mono))
     }
 
     /// The allowed candidates in order: per-agent `models:` (`extra_candidates`) > profile candidates.
@@ -221,7 +240,7 @@ impl QuotaGuard {
                 return Some(cand.clone());
             }
             if status.is_quota_problem(&cand.model, self.set.threshold) {
-                let reset_at = status.reset_at_for(&cand.model, self.set.threshold).filter(|t| *t > Utc::now());
+                let reset_at = status.reset_at_for(&cand.model, self.set.threshold).filter(|t| *t > (self.clock)().utc);
                 self.mark_exhausted(&group, reset_at);
             }
         }
@@ -251,6 +270,7 @@ impl QuotaGuard {
         remaining_budget: Duration,
     ) -> (Runner, Option<DateTime<Utc>>) {
         let st = self.state.lock().unwrap();
+        let now = (self.clock)().utc;
         let cur_group = quota_group(current);
         let cur_time = st.exhausted.get(&cur_group).copied().flatten().or(current_reset);
         if self.set.policy == OnLimit::Wait {
@@ -263,7 +283,7 @@ impl QuotaGuard {
             if let Some(Some(t)) = st.exhausted.get(&quota_group(cand)) {
                 let better = match best.1 {
                     Some(b) => *t < b,
-                    None => duration_until(Some(*t)) <= remaining_budget,
+                    None => wait_from(now, Some(*t)) <= remaining_budget,
                 };
                 if better {
                     best = (cand.clone(), Some(*t));
@@ -284,20 +304,56 @@ impl Ctx<'_> {
     }
 }
 
-/// Brings one agent or stage through its usage limits: what it has tried and how often it has waited.
+/// What one agent or stage has tried so far and how often it has waited.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Attempts {
+    /// One entry per start, so a group can be in it more than once.
+    tried_groups: Vec<String>,
+    waits_done: usize,
+}
+
+impl Attempts {
+    fn new(start: &Runner) -> Self {
+        Attempts { tried_groups: vec![quota_group(start)], waits_done: 0 }
+    }
+
+    fn starts_on(&self, group: &str) -> usize {
+        self.tried_groups.iter().filter(|g| *g == group).count()
+    }
+
+    /// Decides what follows a rate-limited attempt on `active` and records it.
+    fn next(
+        &mut self,
+        quota: &QuotaGuard,
+        active: &Runner,
+        fallbacks: &[Runner],
+        reset_at: Option<DateTime<Utc>>,
+        cancel: &Cancel,
+    ) -> Recovery {
+        let spent: Vec<String> = self.tried_groups.iter().filter(|g| self.starts_on(g) >= MAX_STARTS_PER_GROUP).cloned().collect();
+        let recovery = quota.on_rate_limit(active, fallbacks, reset_at, &spent, self.waits_done, cancel);
+        match &recovery {
+            Recovery::Fallback(next) => self.tried_groups.push(quota_group(next)),
+            Recovery::Wait { .. } => self.waits_done += 1,
+            Recovery::GiveUp(_) => {}
+        }
+        recovery
+    }
+}
+
+/// Brings one agent or stage through its usage limits.
 pub(super) struct Recoverer<'a> {
     ctx: &'a Ctx<'a>,
     who: &'a str,
     fallbacks: &'a [Runner],
     /// Whether the caller holds a stagger slot, which a wait gives back for its duration.
     holds_slot: bool,
-    tried_groups: Vec<String>,
-    waits_done: usize,
+    attempts: Attempts,
 }
 
 impl<'a> Recoverer<'a> {
     pub fn new(ctx: &'a Ctx<'a>, who: &'a str, start: &Runner, fallbacks: &'a [Runner], holds_slot: bool) -> Self {
-        Recoverer { ctx, who, fallbacks, holds_slot, tried_groups: vec![quota_group(start)], waits_done: 0 }
+        Recoverer { ctx, who, fallbacks, holds_slot, attempts: Attempts::new(start) }
     }
 
     /// Handles a rate-limited attempt on `active`. `Ok` means run again on `active`, which may have
@@ -309,7 +365,7 @@ impl<'a> Recoverer<'a> {
         let recovery = if cancel.is_set() {
             Recovery::GiveUp(None)
         } else {
-            ctx.quota.on_rate_limit(active, self.fallbacks, fault.reset_at, &self.tried_groups, self.waits_done, cancel)
+            self.attempts.next(&ctx.quota, active, self.fallbacks, fault.reset_at, cancel)
         };
         // The limit is on record now, so followers see it in `resolve_initial`. Only the leader of the
         // find stage can still have the gate closed; for every other caller this changes nothing.
@@ -318,14 +374,9 @@ impl<'a> Recoverer<'a> {
             Recovery::Fallback(next) => {
                 note(format!("{active} rate limited, falling back to {next}"));
                 switched(active, &next);
-                let group = quota_group(&next);
-                if !self.tried_groups.contains(&group) {
-                    self.tried_groups.push(group);
-                }
                 *active = next;
             }
             Recovery::Wait { runner: next, wait } => {
-                self.waits_done += 1;
                 self.release();
                 note(format!("rate limited, waiting {} for quota reset (Ctrl-C to cancel)", fmt_duration(wait)));
                 let heartbeat = |left| note(format!("still waiting for quota reset ({} left)", fmt_duration(left)));
@@ -361,27 +412,29 @@ impl<'a> Recoverer<'a> {
 }
 
 struct WaitSlot<'a> {
-    state: &'a Mutex<State>,
+    quota: &'a QuotaGuard,
 }
 
 impl<'a> WaitSlot<'a> {
-    fn enter(state: &'a Mutex<State>) -> Self {
-        let mut st = state.lock().unwrap();
+    fn enter(quota: &'a QuotaGuard) -> Self {
+        let mut st = quota.state.lock().unwrap();
+        let now = (quota.clock)().mono;
         if st.active_waiters == 0 {
-            st.wait_started = Some(Instant::now());
+            st.wait_started = Some(now);
         }
         st.active_waiters += 1;
-        Self { state }
+        Self { quota }
     }
 }
 
 impl Drop for WaitSlot<'_> {
     fn drop(&mut self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.quota.state.lock().unwrap();
+        let now = (self.quota.clock)().mono;
         st.active_waiters = st.active_waiters.saturating_sub(1);
         if st.active_waiters == 0 {
             if let Some(started) = st.wait_started.take() {
-                st.waited += started.elapsed();
+                st.waited += now.saturating_duration_since(started);
             }
         }
     }
@@ -390,10 +443,14 @@ impl Drop for WaitSlot<'_> {
 /// Converts an optional reset timestamp into a concrete sleep duration, adding a small safety margin
 /// so we do not wake up slightly before the provider resets its window.
 pub fn duration_until(reset_at: Option<DateTime<Utc>>) -> Duration {
+    wait_from(Utc::now(), reset_at)
+}
+
+fn wait_from(now: DateTime<Utc>, reset_at: Option<DateTime<Utc>>) -> Duration {
     let Some(at) = reset_at else {
         return UNKNOWN_RESET_POLL;
     };
-    let delta = at - Utc::now();
+    let delta = at - now;
     let base = delta.to_std().unwrap_or(Duration::ZERO);
     let margin = if base <= Duration::from_secs(5) { Duration::from_millis(100) } else { Duration::from_secs(2) };
     base + margin
@@ -422,6 +479,12 @@ pub fn sleep_with_heartbeats(total: Duration, cancel: &Cancel, mut on_heartbeat:
         }
     }
 }
+
+#[cfg(test)]
+mod model;
+
+#[cfg(test)]
+mod props;
 
 #[cfg(test)]
 mod tests {
@@ -519,6 +582,21 @@ mod tests {
             }
             other => panic!("expected Wait on codex, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_tried_group_is_free_again_after_its_reset_but_only_once() {
+        let g = guard(OnLimit::Fallback, 0, &["agy/claude-opus-5-6:high", "agy/gemini-4-neon:high"]);
+        let (cancel, claude, gemini) = (Cancel::new(), r("agy/claude-opus-5-6:high"), r("agy/gemini-4-neon:high"));
+        let later = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut attempts = Attempts::new(&claude);
+        assert_eq!(attempts.next(&g, &claude, &[], later, &cancel), Recovery::Fallback(gemini.clone()));
+        g.state.lock().unwrap().exhausted.insert("agy/claude-gpt".into(), Some(Utc::now()));
+        assert_eq!(attempts.next(&g, &gemini, &[], later, &cancel), Recovery::Fallback(claude.clone()));
+        g.state.lock().unwrap().exhausted.insert("agy/gemini".into(), Some(Utc::now()));
+        assert_eq!(attempts.next(&g, &claude, &[], later, &cancel), Recovery::Fallback(gemini.clone()));
+        g.state.lock().unwrap().exhausted.insert("agy/claude-gpt".into(), Some(Utc::now()));
+        assert_eq!(attempts.next(&g, &gemini, &[], later, &cancel), Recovery::GiveUp(None));
     }
 
     #[test]

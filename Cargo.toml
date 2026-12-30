@@ -28,3 +28,7 @@ strip = true
 # The profile dist builds release artifacts with.
 [profile.dist]
 inherits = "release"
+
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std", "bit-set"] }
+stateright = "0.31.0"
