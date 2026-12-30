@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::pipeline::Stagger;
-use stateright::{Checker, Model, Property};
+use stateright::{Checker, HasDiscoveries, Model, Property};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Condvar;
 
@@ -158,6 +158,9 @@ impl Review {
         if queued {
             let from = w.agents[i].active;
             if let Some(next) = self.with_quota(w, |q| q.resolve_initial(&runner(from), &[], &Cancel::new())) {
+                if !w.known.contains_key(&from) && !w.unknown.contains(&from) {
+                    w.broke.get_or_insert(LEAVES_ONLY_A_LIMIT);
+                }
                 self.moved(w, i, index_of(&next));
             }
             w.agents[i].attempts = Attempts::new(&runner(w.agents[i].active));
@@ -167,9 +170,17 @@ impl Review {
         true
     }
 
+    /// Said here again, so that the model does not take the rule from the code it checks.
+    fn may_switch(&self) -> bool {
+        matches!(self.policy, OnLimit::Fallback | OnLimit::Auto)
+    }
+
     fn moved(&self, w: &mut World, i: usize, next: usize) {
         if w.known.contains_key(&next) {
             w.broke.get_or_insert(FALLBACK_IS_FREE);
+        }
+        if !self.may_switch() {
+            w.broke.get_or_insert(POLICY_HOLDS);
         }
         w.agents[i].active = next;
     }
@@ -196,9 +207,13 @@ impl Review {
                 w.agents[i].runs += 1;
             }
             Recovery::Wait { runner, wait } => {
+                let next = index_of(&runner);
+                if !matches!(self.policy, OnLimit::Wait | OnLimit::Auto) || (next != active && !self.may_switch()) {
+                    w.broke.get_or_insert(POLICY_HOLDS);
+                }
                 self.with_stagger(w, |s| s.release());
                 self.with_quota(w, |q| std::mem::forget(WaitSlot::enter(q)));
-                w.agents[i].phase = Phase::Waiting { left: wait.as_millis() as u64, next: index_of(&runner) };
+                w.agents[i].phase = Phase::Waiting { left: wait.as_millis() as u64, next };
             }
             Recovery::GiveUp(_) => {
                 self.with_stagger(w, |s| s.release());
@@ -233,6 +248,8 @@ impl Review {
 }
 
 const FALLBACK_IS_FREE: &str = "a fallback never goes to a group with a known limit";
+const POLICY_HOLDS: &str = "an agent only switches or waits when --on-limit lets it";
+const LEAVES_ONLY_A_LIMIT: &str = "an agent starts elsewhere only while its own group is limited";
 const GIVES_UP_LAST: &str = "an agent gives up only when no candidate is free";
 
 fn runner(i: usize) -> Runner {
@@ -364,6 +381,8 @@ impl Model for Review {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always(FALLBACK_IS_FREE, |_, w: &World| w.broke != Some(FALLBACK_IS_FREE)),
+            Property::always(POLICY_HOLDS, |_, w: &World| w.broke != Some(POLICY_HOLDS)),
+            Property::always(LEAVES_ONLY_A_LIMIT, |_, w: &World| w.broke != Some(LEAVES_ONLY_A_LIMIT)),
             Property::always(GIVES_UP_LAST, |_, w: &World| w.broke != Some(GIVES_UP_LAST)),
             Property::always("agents together wait no longer than --max-wait", |m: &Review, w: &World| w.slept <= m.max_wait),
             Property::always("waits that overlap count once", |m: &Review, w: &World| {
@@ -382,7 +401,9 @@ const SEC: u64 = 1000;
 
 fn check(review: Review) {
     let what = format!("{review:?}");
-    let checker = review.checker().threads(std::thread::available_parallelism().map_or(1, |n| n.get())).spawn_bfs().join();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // a broken bound makes the states endless, so the first failure ends the search
+    let checker = review.checker().threads(threads).finish_when(HasDiscoveries::AnyFailures).spawn_bfs().join();
     println!("{} states: {what}", checker.unique_state_count());
     checker.assert_properties();
 }

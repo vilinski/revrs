@@ -506,12 +506,6 @@ mod tests {
     }
 
     #[test]
-    fn fail_policy_never_recovers() {
-        let g = guard(OnLimit::Fail, 60, &["agy/gemini-4-neon:high"]);
-        assert_eq!(g.on_rate_limit(&r("agy/claude-opus-5-6:high"), &[], None, &[], 0, &Cancel::new()), Recovery::GiveUp(None));
-    }
-
-    #[test]
     fn fallback_switches_across_quota_groups_and_remembers_exhausted_group() {
         let g = guard(OnLimit::Fallback, 60, &["agy/gemini-4-neon:high", "codex/gpt-6.2-sol:high"]);
         let cancel = Cancel::new();
@@ -529,22 +523,6 @@ mod tests {
             g.on_rate_limit(&r("claude/opus:high"), &[], None, &["agy/claude-gpt".into()], 0, &cancel),
             Recovery::Fallback(r("agy/gemini-4-neon:high"))
         );
-    }
-
-    #[test]
-    fn expired_exhaustion_prunes_and_clear_group_keeps_newer_limit() {
-        let g = guard(OnLimit::Fallback, 60, &["agy/gemini-4-neon:high"]);
-        let cancel = Cancel::new();
-        let past = Utc::now() - chrono::Duration::seconds(5);
-        g.mark_exhausted("agy/claude-gpt", Some(past));
-        // Expired timestamp is pruned automatically so the group is usable again
-        assert_eq!(g.resolve_initial(&r("agy/claude-opus-5-6:high"), &[], &cancel), None);
-
-        // clear_group does not erase a fresher exhaustion recorded with a later reset time
-        let future = Utc::now() + chrono::Duration::seconds(300);
-        g.mark_exhausted("agy/claude-gpt", Some(future));
-        g.clear_group(&r("agy/claude-opus-5-6:high"), Utc::now());
-        assert_eq!(g.resolve_initial(&r("agy/claude-opus-5-6:high"), &[], &cancel), Some(r("agy/gemini-4-neon:high")));
     }
 
     #[test]
@@ -582,21 +560,6 @@ mod tests {
             }
             other => panic!("expected Wait on codex, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn a_tried_group_is_free_again_after_its_reset_but_only_once() {
-        let g = guard(OnLimit::Fallback, 0, &["agy/claude-opus-5-6:high", "agy/gemini-4-neon:high"]);
-        let (cancel, claude, gemini) = (Cancel::new(), r("agy/claude-opus-5-6:high"), r("agy/gemini-4-neon:high"));
-        let later = Some(Utc::now() + chrono::Duration::hours(1));
-        let mut attempts = Attempts::new(&claude);
-        assert_eq!(attempts.next(&g, &claude, &[], later, &cancel), Recovery::Fallback(gemini.clone()));
-        g.state.lock().unwrap().exhausted.insert("agy/claude-gpt".into(), Some(Utc::now()));
-        assert_eq!(attempts.next(&g, &gemini, &[], later, &cancel), Recovery::Fallback(claude.clone()));
-        g.state.lock().unwrap().exhausted.insert("agy/gemini".into(), Some(Utc::now()));
-        assert_eq!(attempts.next(&g, &claude, &[], later, &cancel), Recovery::Fallback(gemini.clone()));
-        g.state.lock().unwrap().exhausted.insert("agy/claude-gpt".into(), Some(Utc::now()));
-        assert_eq!(attempts.next(&g, &gemini, &[], later, &cancel), Recovery::GiveUp(None));
     }
 
     #[test]
