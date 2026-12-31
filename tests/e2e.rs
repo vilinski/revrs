@@ -111,6 +111,27 @@ impl Drop for Bench {
 }
 
 #[test]
+fn truncated_manifest_never_becomes_a_comparison_baseline() {
+    let b = Bench::new("partial-manifest");
+    let (code, _, err) = b.review("01", &[], &[]);
+    assert_eq!(code, 1, "{err}");
+    // Reproduce a short write by an older binary after both reports reached disk.
+    let marker = b.root.join("repo/.revrs/tasks/pr-1/01/manifest.json");
+    std::fs::OpenOptions::new().write(true).open(&marker).unwrap().set_len(12).unwrap();
+    let (code, rep, err) = b.review("02", &[], &[]);
+    assert_eq!(code, 1, "{err}");
+    assert!(rep["findings"][0].get("status").is_none(), "a partial round affected the comparison");
+    assert!(!b.artifact("02/prompts/agents/bugs.md").contains("Prior rounds"));
+    let retry = b.cmd(&["--task", "pr-1", "--round", "01"], &[]);
+    assert_eq!(retry.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("incomplete manifest"));
+    assert_eq!(std::fs::metadata(marker).unwrap().len(), 12);
+    let stats: Value = serde_json::from_slice(&b.cmd(&["stats"], &[]).stdout).unwrap();
+    assert_eq!(stats["skipped"][0], "pr-1/01: manifest does not decode");
+    assert_eq!(stats["tasks"][0]["rounds"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn two_rounds_merge_verify_and_compare() {
     let b = Bench::new("rounds");
     let (code, rep, err) = b.review("01", &[], &[]);

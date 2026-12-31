@@ -436,6 +436,12 @@ and:
 Every round keeps a full archive beside its input: composed prompts, each agent's verbatim output,
 findings after every stage, an event log and a manifest with per-agent and per-stage token usage.
 
+revrs publishes `manifest.json` in one rename after it writes both reports.
+A failed write leaves the empty claim in place.
+If a round already contains artifacts, open a new round and copy the inputs there.
+History and comparisons exclude truncated manifests from older versions.
+The `stats` command lists these damaged records in `skipped`.
+
 ## Restrict the material for a review
 
 The caller defines three limits in scope.md.

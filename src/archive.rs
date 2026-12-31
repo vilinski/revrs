@@ -7,13 +7,16 @@ use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 /// A claimed round. The marker (`manifest.json`) is created empty and held under an exclusive lock for
-/// the whole run; it is filled in last, so an empty one is a claim whose run never came back.
+/// the whole run; a locked, complete manifest replaces the empty claim as the last step.
 pub struct Archive {
     dir: PathBuf,
-    _marker: File,
+    _claim: File,
+    published: Mutex<Option<File>>,
 }
 
 impl Archive {
@@ -37,16 +40,13 @@ impl Archive {
         }
         task::check_real_dir(&input)?;
         let marker = Self::claim(&dir)?;
-        Ok(Self { dir, _marker: marker })
+        Ok(Self { dir, _claim: marker, published: Mutex::new(None) })
     }
 
     fn claim(dir: &Path) -> Result<File, String> {
         let path = dir.join(task::MANIFEST_FILE);
         match task::private_file().write(true).create_new(true).open(&path) {
-            Ok(f) => {
-                hold(&f, dir)?;
-                Ok(f)
-            }
+            Ok(f) => lock_claim(f, dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reclaim(dir),
             Err(e) => Err(format!("create {}: {e}", path.display())),
         }
@@ -63,6 +63,9 @@ impl Archive {
         if name.is_empty() || rel.is_absolute() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
             return Err(format!("artifact {name:?} escapes the round directory"));
         }
+        if rel == Path::new(task::MANIFEST_FILE) || rel == Path::new(task::PENDING_MANIFEST) {
+            return Err(format!("artifact {name} is reserved for manifest publication"));
+        }
         let path = self.dir.join(rel);
         if let Some(parent) = path.parent() {
             task::private_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -71,8 +74,34 @@ impl Archive {
     }
 
     pub fn write(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        if name == task::MANIFEST_FILE {
+            return self.publish(|file| file.write_all(data));
+        }
         let mut f = self.writer(name)?;
         f.write_all(data).and_then(|_| f.flush()).map_err(|e| format!("write {name}: {e}"))
+    }
+
+    /// Keep both inodes locked across the rename so cleanup cannot remove a live round.
+    fn publish(&self, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<(), String> {
+        let mut published = self.published.lock().unwrap();
+        if published.is_some() {
+            return Err(format!("round {} has already run", self.dir.display()));
+        }
+        let pending = self.dir.join(task::PENDING_MANIFEST);
+        let mut file =
+            task::private_file().write(true).create_new(true).open(&pending).map_err(|e| format!("create {}: {e}", pending.display()))?;
+        let result = (|| {
+            hold(&file, &self.dir)?;
+            write(&mut file).and_then(|_| file.sync_all()).map_err(|e| format!("write {}: {e}", task::MANIFEST_FILE))?;
+            fs::rename(&pending, self.dir.join(task::MANIFEST_FILE)).map_err(|e| format!("publish {}: {e}", task::MANIFEST_FILE))?;
+            *published = Some(file);
+            Ok(())
+        })();
+        if result.is_err() {
+            // Preserve the publication error even if cleanup also fails.
+            let _ = fs::remove_file(pending);
+        }
+        result
     }
 }
 
@@ -92,11 +121,29 @@ fn reclaim(dir: &Path) -> Result<File, String> {
     if !m.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
+    if m.len() > 0 && task::read_manifest(dir)?.is_none() {
+        return Err(format!("round {} has an incomplete manifest: open a new round instead", dir.display()));
+    }
     if m.len() > 0 {
         return Err(format!("round {} has already run, {} is in place: open a new round instead", dir.display(), task::MANIFEST_FILE));
     }
-    let f = OpenOptions::new().write(true).open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let f = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    lock_claim(f, dir)
+}
+
+/// A competing run may have completed between creation or open and the lock.
+fn lock_claim(f: File, dir: &Path) -> Result<File, String> {
     hold(&f, dir)?;
+    let path = dir.join(task::MANIFEST_FILE);
+    let current = fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    let held = f.metadata().map_err(|e| format!("stat claim {}: {e}", path.display()))?;
+    if !current.is_file() || current.len() != 0 || (current.dev(), current.ino()) != (held.dev(), held.ino()) {
+        return Err(format!("round {} changed before locking: open a new round instead", dir.display()));
+    }
     task::check_reclaim(dir)?;
     Ok(f)
 }
@@ -125,7 +172,7 @@ pub struct PriorRound {
     pub started: Option<chrono::DateTime<chrono::Utc>>,
     pub mtime: std::time::SystemTime,
     pub report: Option<Value>,
-    fallback_manifest: Option<Value>,
+    manifest: Value,
 }
 
 fn read_json(path: PathBuf) -> Option<Value> {
@@ -139,15 +186,22 @@ fn start_time(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// Every finished round of a task, oldest first.
 pub fn prior_rounds(task_dir: &Path) -> Result<Vec<PriorRound>, String> {
+    load_rounds(task_dir, |_| {})
+}
+
+fn load_rounds(task_dir: &Path, mut damaged: impl FnMut(&str)) -> Result<Vec<PriorRound>, String> {
     let mut out = Vec::new();
-    for name in task::rounds(task_dir)? {
+    for name in task::marked_rounds(task_dir)? {
         let dir = task_dir.join(&name);
+        let Some(manifest) = task::read_manifest(&dir)? else {
+            damaged(&name);
+            continue;
+        };
         let mtime = fs::metadata(&dir).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         let report = read_json(dir.join(task::FINDINGS_FILE));
         let started = report.as_ref().and_then(|r| start_time(&r["stats"]["started_at"]));
-        let fallback_manifest = if started.is_none() { read_json(dir.join(task::MANIFEST_FILE)) } else { None };
-        let started = started.or_else(|| start_time(&fallback_manifest.as_ref()?["started_at"]));
-        out.push(PriorRound { name, started, mtime, report, fallback_manifest });
+        let started = started.or_else(|| start_time(&manifest["started_at"]));
+        out.push(PriorRound { name, started, mtime, report, manifest });
     }
     out.sort_by_key(|r| r.started.map(std::time::SystemTime::from).unwrap_or(r.mtime));
     Ok(out)
@@ -210,7 +264,7 @@ pub struct Removal {
     pub size_mb: f64,
 }
 
-/// Removes one task and everything under it — the only thing in revrs that deletes. Refuses a task any
+/// Removes one task and everything under it. Refuses a task any
 /// round of which is claimed by a live run. That is a check and not a guarantee: the lock is released as
 /// the check moves on.
 pub fn cleanup(tasks_dir: &Path, id: &str) -> Result<CleanupResult, String> {
@@ -226,10 +280,11 @@ pub fn cleanup(tasks_dir: &Path, id: &str) -> Result<CleanupResult, String> {
             continue;
         }
         rounds += 1;
-        if let Ok(f) = OpenOptions::new().write(true).open(&marker) {
-            if !try_lock(&f) {
-                return Err(format!("task {id} has a live run in {}, not removed", entry.path().display()));
-            }
+        match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&marker) {
+            Ok(f) if !try_lock(&f) => return Err(format!("task {id} has a live run in {}, not removed", entry.path().display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("check lock {}: {e}", marker.display())),
         }
     }
     let size_mb = dir_size(&dir) as f64 / (1024.0 * 1024.0);
@@ -312,13 +367,10 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
         }
         let dir = root.join(&id);
         let mut rounds = Vec::new();
-        for prior in prior_rounds(&dir)? {
+        for prior in load_rounds(&dir, |name| skipped.push(format!("{id}/{name}: manifest does not decode")))? {
             let name = prior.name;
             let rd = dir.join(&name);
-            let Some(manifest) = prior.fallback_manifest.or_else(|| read_json(rd.join(task::MANIFEST_FILE))) else {
-                skipped.push(format!("{id}/{name}: manifest does not decode"));
-                continue;
-            };
+            let manifest = prior.manifest;
             let (found, synth, verified) =
                 (read_json(rd.join(task::FOUND_FILE)), read_json(rd.join(task::DEDUPED_FILE)), read_json(rd.join(task::VERIFIED_FILE)));
             let retries = fs::read_to_string(rd.join(task::EVENTS_FILE))
@@ -413,6 +465,45 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         f().unwrap()
+    }
+
+    #[test]
+    fn short_write_keeps_the_claim_empty_and_publication_keeps_the_lock() {
+        let tmp = std::env::temp_dir().join(format!("revrs-publish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let paths = task::scaffold(&tmp, "t", "r").unwrap();
+        let archive = Archive::new(&tmp, "t", "r").unwrap();
+        let marker = paths.round_dir.join(task::MANIFEST_FILE);
+        let pending = paths.round_dir.join(task::PENDING_MANIFEST);
+        let err = archive
+            .publish(|file| {
+                file.write_all(b"{")?;
+                assert_eq!(fs::metadata(&marker)?.len(), 0);
+                Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+            })
+            .unwrap_err();
+        assert!(err.contains(task::MANIFEST_FILE));
+        assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+        assert!(!pending.exists());
+        assert!(task::rounds(&paths.task_dir).unwrap().is_empty());
+        assert!(cleanup(&tmp, "t").is_err());
+
+        fs::write(&pending, "existing").unwrap();
+        assert!(archive.write(task::MANIFEST_FILE, b"{}").is_err());
+        assert_eq!(fs::read(&pending).unwrap(), b"existing");
+        fs::remove_file(&pending).unwrap();
+        let old_claim = OpenOptions::new().write(true).open(&marker).unwrap();
+        archive.write(task::MANIFEST_FILE, b"{}").unwrap();
+        assert!(!try_lock(&old_claim), "cleanup may have opened the claim before publication");
+        assert!(archive.write(task::MANIFEST_FILE, b"wrong").is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"{}");
+        assert!(!pending.exists());
+        assert!(cleanup(&tmp, "t").is_err());
+        drop(archive);
+        eventually(|| if try_lock(&old_claim) { Ok(()) } else { Err("claim still locked".into()) });
+        assert!(lock_claim(old_claim, &paths.round_dir).is_err());
+        eventually(|| cleanup(&tmp, "t"));
+        fs::remove_dir(tmp).unwrap();
     }
 
     #[test]

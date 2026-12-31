@@ -32,6 +32,7 @@ pub const GOAL_FILE: &str = "goal.md";
 pub const PROFILE_FILE: &str = "profile.md";
 pub const CONTEXT_DIR: &str = "context";
 pub const MANIFEST_FILE: &str = "manifest.json";
+pub(crate) const PENDING_MANIFEST: &str = ".manifest.json.tmp";
 pub const FINDINGS_FILE: &str = "findings.json";
 pub const REPORT_FILE: &str = "report.md";
 pub const META_FILE: &str = "task.md";
@@ -81,27 +82,66 @@ pub fn load_meta(dir: &Path) -> Result<Meta, String> {
     Ok(v.unwrap_or_default())
 }
 
-/// A round has run when its manifest is a regular, non-empty file. An empty one is a claim whose run
-/// never came back.
-pub fn has_run(round: &Path) -> bool {
-    match fs::symlink_metadata(round.join(MANIFEST_FILE)) {
-        Ok(m) => m.file_type().is_file() && m.len() > 0,
-        Err(_) => false,
+/// Older binaries could leave a nonempty prefix of the JSON after a failed write.
+/// Keep unreadable manifests distinct from damaged ones.
+pub(crate) fn read_manifest(round: &Path) -> Result<Option<serde_json::Value>, String> {
+    let path = round.join(MANIFEST_FILE);
+    if !has_marker(round)? {
+        return Ok(None);
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    if !file.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?.is_file() {
+        return Ok(None);
+    }
+    match serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file)) {
+        Ok(record) => Ok(record.is_object().then_some(record)),
+        Err(e) if e.is_io() => Err(format!("read {}: {e}", path.display())),
+        Err(_) => Ok(None),
     }
 }
 
-/// Rounds of a task that carry a run's record of itself, in directory order.
+fn has_marker(round: &Path) -> Result<bool, String> {
+    let path = round.join(MANIFEST_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(m) => Ok(m.is_file() && m.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
+}
+
+pub fn has_run(round: &Path) -> bool {
+    matches!(read_manifest(round), Ok(Some(_)))
+}
+
+/// Finished rounds in directory order.
 pub fn rounds(task_dir: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for name in marked_rounds(task_dir)? {
+        if read_manifest(&task_dir.join(&name))?.is_some() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Include damaged records so that stats can report them in `skipped`.
+pub(crate) fn marked_rounds(task_dir: &Path) -> Result<Vec<String>, String> {
     let rd = match fs::read_dir(task_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(format!("read {}: {e}", task_dir.display())),
     };
-    let mut out: Vec<String> = rd
-        .filter_map(Result::ok)
-        .filter(|e| e.path().is_dir() && has_run(&e.path()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut out = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("read {}: {e}", task_dir.display()))?;
+        if entry.path().is_dir() && has_marker(&entry.path())? {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
     out.sort();
     Ok(out)
 }
@@ -252,7 +292,7 @@ pub fn scaffold(tasks_dir: &Path, task: &str, run: &str) -> Result<Paths, String
         p.created.push("round_dir");
     }
     check_real_dir(&round)?;
-    if has_run(&round) {
+    if read_manifest(&round)?.is_some() {
         return Err(format!(
             "round {} has already run, {MANIFEST_FILE} is in place: a round that went badly is exactly the \
              one a later reflection agent reads, so it is never reused",
@@ -260,6 +300,9 @@ pub fn scaffold(tasks_dir: &Path, task: &str, run: &str) -> Result<Paths, String
         ));
     }
     if round.join(MANIFEST_FILE).exists() {
+        if fs::symlink_metadata(round.join(MANIFEST_FILE)).is_ok_and(|m| m.len() > 0) {
+            return Err(format!("round {} has an incomplete manifest: open a new round instead", round.display()));
+        }
         check_reclaim(&round)?;
     }
     if mkdir(&input)? {
