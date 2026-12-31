@@ -1,7 +1,7 @@
 ---
 description: narrow last pass before merge — two agents, and nothing below major is reported
 models:
-  - claude/opus:high
+  - claude/opus:medium
   - agy/gemini-4-neon:high
   - codex/gpt-6.2-sol:high
 agents:

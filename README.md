@@ -300,7 +300,7 @@ entries are fallbacks tried in order when `--only` or a quota limit moves work:
 description: house review
 extends: comprehensive            # use that profile's text; omit to write your own body
 models:
-  - claude/opus:high              # primary
+  - claude/opus:medium            # primary
   - agy/gemini-4-neon:high        # first fallback
   - codex/gpt-6.2-sol:high        # second fallback
 agents:

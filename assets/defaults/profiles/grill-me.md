@@ -2,7 +2,7 @@
 description: every agent adversarial — bugs+intent and conventions+quality, each run once on claude and once on codex
 extends: comprehensive
 models:
-  - claude/opus:high
+  - claude/opus:medium
   - agy/gemini-4-neon:high
   - codex/gpt-6.2-sol:high
 agents:

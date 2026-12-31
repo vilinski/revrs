@@ -1,7 +1,7 @@
 ---
 description: every code lens across three claude agents plus an adversarial and security codex peer
 models:
-  - claude/opus:high
+  - claude/opus:medium
   - agy/gemini-4-neon:high
   - codex/gpt-6.2-sol:high
 agents:

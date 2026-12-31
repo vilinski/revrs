@@ -296,7 +296,7 @@ fn only_moves_a_peer_onto_a_kept_executor_and_keeps_its_lens() {
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]));
     let peer = agent(&rep, "adversarial");
     assert_eq!((peer["executor"].as_str(), peer["moved_from"].as_str()), (Some("claude"), Some("codex/gpt-6.2-sol:high")), "{peer}");
-    assert!(err.contains("agent adversarial: codex/gpt-6.2-sol:high skipped by --only, runs on claude/opus:high"), "{err}");
+    assert!(err.contains("agent adversarial: codex/gpt-6.2-sol:high skipped by --only, runs on claude/opus:medium"), "{err}");
     let bugs = agent(&rep, "bugs");
     assert!(bugs.get("moved_from").is_none(), "an agent left in place carries no mark: {bugs}");
 }
@@ -321,8 +321,8 @@ fn a_claude_limit_degrades_its_agents_and_only_codex_reviews_without_claude() {
     assert_eq!(b.calls().iter().filter(|c| c["bin"] == "claude").count(), before, "claude is never started\n{err}");
     assert_eq!(rep["sources"]["degraded"], serde_json::json!([]), "{err}");
     let bugs = agent(&rep, "bugs");
-    assert_eq!((bugs["executor"].as_str(), bugs["moved_from"].as_str()), (Some("codex"), Some("claude/opus:high")), "{bugs}");
-    assert!(err.contains("stage verify: claude/opus:high skipped by --only, runs on codex/"), "{err}");
+    assert_eq!((bugs["executor"].as_str(), bugs["moved_from"].as_str()), (Some("codex"), Some("claude/opus:medium")), "{bugs}");
+    assert!(err.contains("stage verify: claude/opus:medium skipped by --only, runs on codex/"), "{err}");
 }
 
 #[test]

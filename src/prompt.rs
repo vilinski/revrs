@@ -705,13 +705,13 @@ mod tests {
         };
         let fc = only("final", &["claude"]).unwrap();
         let fc_roster = set.roster(&fc, &[]).unwrap();
-        assert_eq!(fc_roster[1].runner.to_string(), "claude/opus:high");
+        assert_eq!(fc_roster[1].runner.to_string(), "claude/opus:medium");
         assert_eq!(fc_roster[1].lenses, vec!["adversarial"]);
         let fx = only("final", &["codex"]).unwrap();
         assert!(set.roster(&fx, &[]).unwrap().iter().all(|a| a.runner.to_string() == "codex/gpt-6.2-sol:high"));
         assert_eq!(set.resolve_stage(&fx, "verify").unwrap().1.executor, "codex");
         let lens_agent = set.roster(&fx, &["bugs".into()]).unwrap().remove(0);
-        assert_eq!((lens_agent.runner.executor.as_str(), lens_agent.moved_from.as_str()), ("codex", "claude/opus:high"));
+        assert_eq!((lens_agent.runner.executor.as_str(), lens_agent.moved_from.as_str()), ("codex", "claude/opus:medium"));
         let (_, stage_notes) = set.profile("final").unwrap().only(&["codex".into()]).unwrap();
         assert_eq!(stage_notes.len(), 2, "{stage_notes:?}");
         assert!(only("comprehensive", &["opencode"]).is_err(), "nothing in it runs on opencode");
