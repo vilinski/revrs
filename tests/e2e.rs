@@ -111,6 +111,26 @@ impl Drop for Bench {
 }
 
 #[test]
+fn stats_skips_an_unreadable_manifest_without_losing_other_rounds() {
+    use std::os::unix::fs::PermissionsExt;
+    let b = Bench::new("unreadable-manifest");
+    for name in ["good", "private"] {
+        b.round(name);
+        std::fs::write(b.root.join("repo/.revrs/tasks/pr-1").join(name).join("manifest.json"), "{}").unwrap();
+    }
+    let marker = b.root.join("repo/.revrs/tasks/pr-1/private/manifest.json");
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&marker).is_ok() {
+        return; // A privileged test process can read mode 000.
+    }
+    let out = b.cmd(&["stats"], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["tasks"][0]["rounds"][0]["round"], "good");
+    assert!(stats["skipped"][0].as_str().unwrap().starts_with("pr-1/private: open "));
+}
+
+#[test]
 fn truncated_manifest_never_becomes_a_comparison_baseline() {
     let b = Bench::new("partial-manifest");
     let (code, _, err) = b.review("01", &[], &[]);

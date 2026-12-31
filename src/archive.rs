@@ -186,16 +186,25 @@ fn start_time(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// Every finished round of a task, oldest first.
 pub fn prior_rounds(task_dir: &Path) -> Result<Vec<PriorRound>, String> {
-    load_rounds(task_dir, |_| {})
+    load_rounds(task_dir, |_, _| {})
 }
 
-fn load_rounds(task_dir: &Path, mut damaged: impl FnMut(&str)) -> Result<Vec<PriorRound>, String> {
+fn load_rounds(task_dir: &Path, mut damaged: impl FnMut(&str, &str)) -> Result<Vec<PriorRound>, String> {
     let mut out = Vec::new();
-    for name in task::marked_rounds(task_dir)? {
+    for name in task::round_dirs(task_dir)? {
         let dir = task_dir.join(&name);
-        let Some(manifest) = task::read_manifest(&dir)? else {
-            damaged(&name);
-            continue;
+        let manifest = match task::read_manifest(&dir) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                if task::has_marker(&dir).unwrap_or(false) {
+                    damaged(&name, "manifest does not decode");
+                }
+                continue;
+            }
+            Err(error) => {
+                damaged(&name, &error);
+                continue;
+            }
         };
         let mtime = fs::metadata(&dir).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
         let report = read_json(dir.join(task::FINDINGS_FILE));
@@ -280,7 +289,7 @@ pub fn cleanup(tasks_dir: &Path, id: &str) -> Result<CleanupResult, String> {
             continue;
         }
         rounds += 1;
-        match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&marker) {
+        match OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&marker) {
             Ok(f) if !try_lock(&f) => return Err(format!("task {id} has a live run in {}, not removed", entry.path().display())),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -367,7 +376,7 @@ pub fn stats(tasks_dir: &Path, only: Option<&str>) -> Result<Value, String> {
         }
         let dir = root.join(&id);
         let mut rounds = Vec::new();
-        for prior in load_rounds(&dir, |name| skipped.push(format!("{id}/{name}: manifest does not decode")))? {
+        for prior in load_rounds(&dir, |name, reason| skipped.push(format!("{id}/{name}: {reason}")))? {
             let name = prior.name;
             let rd = dir.join(&name);
             let manifest = prior.manifest;

@@ -104,7 +104,7 @@ pub(crate) fn read_manifest(round: &Path) -> Result<Option<serde_json::Value>, S
     }
 }
 
-fn has_marker(round: &Path) -> Result<bool, String> {
+pub(crate) fn has_marker(round: &Path) -> Result<bool, String> {
     let path = round.join(MANIFEST_FILE);
     match fs::symlink_metadata(&path) {
         Ok(m) => Ok(m.is_file() && m.len() > 0),
@@ -120,16 +120,15 @@ pub fn has_run(round: &Path) -> bool {
 /// Finished rounds in directory order.
 pub fn rounds(task_dir: &Path) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    for name in marked_rounds(task_dir)? {
-        if read_manifest(&task_dir.join(&name))?.is_some() {
+    for name in round_dirs(task_dir)? {
+        if has_run(&task_dir.join(&name)) {
             names.push(name);
         }
     }
     Ok(names)
 }
 
-/// Include damaged records so that stats can report them in `skipped`.
-pub(crate) fn marked_rounds(task_dir: &Path) -> Result<Vec<String>, String> {
+pub(crate) fn round_dirs(task_dir: &Path) -> Result<Vec<String>, String> {
     let rd = match fs::read_dir(task_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -138,7 +137,7 @@ pub(crate) fn marked_rounds(task_dir: &Path) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for entry in rd {
         let entry = entry.map_err(|e| format!("read {}: {e}", task_dir.display()))?;
-        if entry.path().is_dir() && has_marker(&entry.path())? {
+        if entry.path().is_dir() {
             out.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
