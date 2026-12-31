@@ -319,6 +319,56 @@ mod tests {
         parse(raw).unwrap()
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config { failure_persistence: None, ..Default::default() })]
+        #[test]
+        fn every_input_contributes_once(
+            samples in proptest::collection::vec((0u8..5, 0i64..=100, 0usize..3), 1..16),
+            replies in proptest::collection::vec((proptest::collection::vec(0usize..20, 0..12), 0usize..3), 0..12),
+        ) {
+            let kinds = ["", KIND_QUESTION, KIND_PRE_EXISTING];
+            let buckets = ["finding", BUCKET_QUESTION, BUCKET_PRE_EXISTING];
+            let inputs: Vec<_> = samples.iter().enumerate().map(|(i, &(agent, confidence, kind))| {
+                let mut input = f(&i.to_string(), &agent.to_string(), "major", confidence);
+                input.lenses = vec![i.to_string()];
+                input.kind = kinds[kind].into();
+                input
+            }).collect();
+            let groups: Vec<_> = replies.iter().map(|(ids, bucket)| Group {
+                ids: ids.iter().map(usize::to_string).collect(),
+                bucket: buckets[*bucket].into(),
+                ..Default::default()
+            }).collect();
+
+            // Look up each input's first claim independently. Each orphan gets its own group.
+            let mut expected = std::collections::BTreeMap::new();
+            for (id, &(_, _, kind)) in samples.iter().enumerate() {
+                let key = replies.iter().enumerate().find(|(_, (ids, _))| ids.contains(&id))
+                    .map(|(index, (_, bucket))| (*bucket, index)).unwrap_or((kind, replies.len() + id));
+                expected.entry(key).or_insert_with(Vec::new).push(id);
+            }
+            let (out, _) = apply(&groups, &inputs);
+            for (bucket, findings) in [out.findings, out.open_questions, out.pre_existing].iter().enumerate() {
+                let members: Vec<_> = expected.range((bucket, 0)..=(bucket, usize::MAX)).map(|(_, ids)| ids).collect();
+                assert_eq!(findings.len(), members.len());
+                for (finding, ids) in findings.iter().zip(members) {
+                    assert_eq!(finding.kind, kinds[bucket]);
+                    let mut actual: Vec<_> = finding.lenses.iter().map(|s| s.parse::<usize>().unwrap()).collect();
+                    actual.sort_unstable();
+                    assert_eq!(&actual, ids);
+                    let sources: HashSet<_> = ids.iter().map(|&id| samples[id].0.to_string()).collect();
+                    assert_eq!(finding.sources.len(), sources.len());
+                    assert_eq!(finding.sources.iter().cloned().collect::<HashSet<_>>(), sources);
+                    let top = ids.iter().map(|&id| samples[id].1).max().unwrap();
+                    let score = if bucket == 0 && top < 99 {
+                        (top + 10 * (sources.len() as i64 - 1)).min(99)
+                    } else { top };
+                    assert_eq!(finding.confidence, score);
+                }
+            }
+        }
+    }
+
     #[test]
     fn merge_derives_everything_from_the_inputs() {
         let inputs = vec![f("a-1", "a", "minor", 60), f("b-1", "b", "major", 70), f("a-2", "a", "minor", 40)];

@@ -47,6 +47,44 @@ impl Now {
     }
 }
 
+trait Clock: Send + Sync {
+    fn now(&self) -> Now;
+    fn sleep(&self, duration: Duration, cancel: &Cancel) -> bool;
+}
+
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Now {
+        Now::read()
+    }
+
+    fn sleep(&self, duration: Duration, cancel: &Cancel) -> bool {
+        cancel.sleep(duration)
+    }
+}
+
+#[cfg(test)]
+/// A sequential test clock. The model schedules overlapping waits itself.
+struct SimClock(Mutex<Now>);
+
+#[cfg(test)]
+impl Clock for SimClock {
+    fn now(&self) -> Now {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep(&self, duration: Duration, cancel: &Cancel) -> bool {
+        if cancel.is_set() {
+            return false;
+        }
+        let mut now = self.0.lock().unwrap();
+        now.utc += duration;
+        now.mono += duration;
+        true
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Quota groups observed as exhausted during this run -> earliest known reset time, if any.
@@ -87,14 +125,21 @@ pub struct Settings {
 pub struct QuotaGuard {
     set: Settings,
     state: Mutex<State>,
-    /// [`Now::read`], except in the model, which moves time itself.
-    clock: Box<dyn Fn() -> Now + Send + Sync>,
+    clock: Box<dyn Clock>,
+    probe: fn(&Settings, &Runner, &Cancel) -> Status,
+}
+
+fn probe_executor(set: &Settings, runner: &Runner, cancel: &Cancel) -> Status {
+    check::executors(std::slice::from_ref(runner), &set.workdir, set.preserve_api_key, set.threshold, cancel)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 impl QuotaGuard {
     pub fn new(set: Settings) -> Self {
         let state = Mutex::new(State { waited: set.preflight_wait, ..Default::default() });
-        Self { set, state, clock: Box::new(Now::read) }
+        Self { set, state, clock: Box::new(SystemClock), probe: probe_executor }
     }
 
     /// Before starting an agent or stage, if its quota group is already known to be exhausted from
@@ -125,7 +170,7 @@ impl QuotaGuard {
         let group = quota_group(current);
         // Ignore stale or clock-skewed reset timestamps in the past; otherwise prune_expired()
         // would immediately clear the group we just observed failing with a rate limit.
-        let reset_at = reset_at.filter(|t| *t > (self.clock)().utc);
+        let reset_at = reset_at.filter(|t| *t > self.clock.now().utc);
         self.mark_exhausted(&group, reset_at);
 
         if self.set.policy.allow_fallback() {
@@ -147,7 +192,7 @@ impl QuotaGuard {
 
         let remaining = self.remaining_wait_budget();
         let (target, chosen_reset) = self.pick_wait_target(current, extra_candidates, reset_at, remaining);
-        let wait = wait_from((self.clock)().utc, chosen_reset);
+        let wait = wait_from(self.clock.now().utc, chosen_reset);
         if self.set.max_wait.is_zero() || wait > remaining {
             return Recovery::GiveUp(Some(format!(
                 "quota reset in {} exceeds --max-wait {}",
@@ -162,7 +207,7 @@ impl QuotaGuard {
     /// Returns `false` if canceled before the wait finishes.
     pub fn wait(&self, wait: Duration, cancel: &Cancel, on_heartbeat: impl FnMut(Duration)) -> bool {
         let _guard = WaitSlot::enter(self);
-        sleep_with_heartbeats(wait, cancel, on_heartbeat)
+        sleep_on(self.clock.as_ref(), wait, cancel, on_heartbeat)
     }
 
     /// Clears a quota group's exhausted status after waiting out its reset, unless another thread
@@ -182,7 +227,7 @@ impl QuotaGuard {
     }
 
     fn prune_expired(&self) {
-        let now = (self.clock)().utc;
+        let now = self.clock.now().utc;
         let mut st = self.state.lock().unwrap();
         let State { exhausted, checked, .. } = &mut *st;
         exhausted.retain(|group, reset_at| {
@@ -198,7 +243,7 @@ impl QuotaGuard {
     /// without one never expires by itself, so it says nothing about the present.
     fn reset_is_ahead(&self, runner: &Runner) -> bool {
         let st = self.state.lock().unwrap();
-        st.exhausted.get(&quota_group(runner)).copied().flatten().is_some_and(|t| t > (self.clock)().utc)
+        st.exhausted.get(&quota_group(runner)).copied().flatten().is_some_and(|t| t > self.clock.now().utc)
     }
 
     fn is_exhausted(&self, group: &str) -> bool {
@@ -206,7 +251,7 @@ impl QuotaGuard {
     }
 
     fn mark_exhausted(&self, group: &str, reset_at: Option<DateTime<Utc>>) {
-        let now = (self.clock)().utc;
+        let now = self.clock.now().utc;
         let mut st = self.state.lock().unwrap();
         let entry = st.exhausted.entry(group.to_string()).or_insert(None);
         match (*entry, reset_at) {
@@ -218,7 +263,7 @@ impl QuotaGuard {
 
     fn remaining_wait_budget(&self) -> Duration {
         let st = self.state.lock().unwrap();
-        self.set.max_wait.saturating_sub(st.elapsed_waited((self.clock)().mono))
+        self.set.max_wait.saturating_sub(st.elapsed_waited(self.clock.now().mono))
     }
 
     /// The allowed candidates in order: per-agent `models:` (`extra_candidates`) > profile candidates.
@@ -247,7 +292,7 @@ impl QuotaGuard {
                 return Some(cand.clone());
             }
             if status.is_quota_problem(&cand.model, self.set.threshold) {
-                let reset_at = status.reset_at_for(&cand.model, self.set.threshold).filter(|t| *t > (self.clock)().utc);
+                let reset_at = status.reset_at_for(&cand.model, self.set.threshold).filter(|t| *t > self.clock.now().utc);
                 self.mark_exhausted(&group, reset_at);
             }
         }
@@ -258,11 +303,7 @@ impl QuotaGuard {
         if let Some(cached) = self.state.lock().unwrap().checked.get(&runner.executor).cloned() {
             return cached;
         }
-        let queried =
-            check::executors(std::slice::from_ref(runner), &self.set.workdir, self.set.preserve_api_key, self.set.threshold, cancel)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
+        let queried = (self.probe)(&self.set, runner, cancel);
         if !cancel.is_set() {
             self.state.lock().unwrap().checked.insert(runner.executor.clone(), queried.clone());
         }
@@ -277,7 +318,7 @@ impl QuotaGuard {
         remaining_budget: Duration,
     ) -> (Runner, Option<DateTime<Utc>>) {
         let st = self.state.lock().unwrap();
-        let now = (self.clock)().utc;
+        let now = self.clock.now().utc;
         let cur_group = quota_group(current);
         let cur_time = st.exhausted.get(&cur_group).copied().flatten().or(current_reset);
         if self.set.policy == OnLimit::Wait {
@@ -393,7 +434,7 @@ impl<'a> Recoverer<'a> {
                     if !ctx.quota.wait(wait, cancel, heartbeat) {
                         return Err(format!("wait for quota reset: {}", cancel.cause()));
                     }
-                    ctx.quota.clear_group(&next, Utc::now());
+                    ctx.quota.clear_group(&next, ctx.quota.clock.now().utc);
                     if self.holds_slot {
                         // any index but the leader's
                         ctx.stagger.acquire(1, cancel)?;
@@ -436,7 +477,7 @@ struct WaitSlot<'a> {
 impl<'a> WaitSlot<'a> {
     fn enter(quota: &'a QuotaGuard) -> Self {
         let mut st = quota.state.lock().unwrap();
-        let now = (quota.clock)().mono;
+        let now = quota.clock.now().mono;
         if st.active_waiters == 0 {
             st.wait_started = Some(now);
         }
@@ -448,7 +489,7 @@ impl<'a> WaitSlot<'a> {
 impl Drop for WaitSlot<'_> {
     fn drop(&mut self) {
         let mut st = self.quota.state.lock().unwrap();
-        let now = (self.quota.clock)().mono;
+        let now = self.quota.clock.now().mono;
         st.active_waiters = st.active_waiters.saturating_sub(1);
         if st.active_waiters == 0 {
             if let Some(started) = st.wait_started.take() {
@@ -476,22 +517,26 @@ fn wait_from(now: DateTime<Utc>, reset_at: Option<DateTime<Utc>>) -> Duration {
 
 /// Sleeps for `total`, invoking `on_heartbeat(remaining)` every [`WAIT_HEARTBEAT`] and returning
 /// `false` immediately if `cancel` is triggered.
-pub fn sleep_with_heartbeats(total: Duration, cancel: &Cancel, mut on_heartbeat: impl FnMut(Duration)) -> bool {
-    let deadline = Instant::now() + total;
+pub fn sleep_with_heartbeats(total: Duration, cancel: &Cancel, on_heartbeat: impl FnMut(Duration)) -> bool {
+    sleep_on(&SystemClock, total, cancel, on_heartbeat)
+}
+
+fn sleep_on(clock: &dyn Clock, total: Duration, cancel: &Cancel, mut on_heartbeat: impl FnMut(Duration)) -> bool {
+    let deadline = clock.now().mono + total;
     loop {
         if cancel.is_set() {
             return false;
         }
-        let now = Instant::now();
+        let now = clock.now().mono;
         if now >= deadline {
             return true;
         }
         let rem = deadline - now;
         let slice = rem.min(WAIT_HEARTBEAT);
-        if !cancel.sleep(slice) {
+        if !clock.sleep(slice, cancel) {
             return false;
         }
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(clock.now().mono);
         if left >= Duration::from_secs(1) {
             on_heartbeat(left);
         }
@@ -587,6 +632,47 @@ mod tests {
         assert!(!g.reset_is_ahead(&claude));
         g.mark_exhausted("agy/claude-gpt", Some(Utc::now() + chrono::Duration::seconds(30)));
         assert!(g.reset_is_ahead(&claude));
+    }
+
+    #[test]
+    fn simulated_wait_accounts_for_cancellation_and_reset() {
+        let mut g = guard(OnLimit::Wait, 7201, &[]);
+        let start = Now::read();
+        g.clock = Box::new(SimClock(Mutex::new(start)));
+        let agent = r("codex/gpt-6.2-sol:high");
+        let total = Duration::from_secs(7200) + Duration::from_millis(250);
+        g.mark_exhausted(&quota_group(&agent), Some(start.utc + total));
+        let cancel = Cancel::new();
+        assert!(!g.wait(total, &cancel, |left| {
+            assert_eq!(left, total - WAIT_HEARTBEAT);
+            cancel.cancel();
+        }));
+        assert!(g.reset_is_ahead(&agent));
+        assert_eq!(g.remaining_wait_budget(), g.set.max_wait - WAIT_HEARTBEAT);
+        assert!(g.wait(total - WAIT_HEARTBEAT, &Cancel::new(), |_| {}));
+        assert_eq!(g.clock.now().mono - start.mono, total);
+        assert_eq!(g.remaining_wait_budget(), Duration::from_millis(750));
+        g.prune_expired();
+        assert!(!g.is_exhausted(&quota_group(&agent)));
+    }
+
+    #[test]
+    fn cancelled_probe_does_not_poison_the_cache() {
+        let mut g = guard(OnLimit::Fallback, 60, &[]);
+        let agent = r("codex/gpt-6.2-sol:high");
+        g.probe = |_, _, cancel| {
+            cancel.cancel();
+            Status::default()
+        };
+        g.check_executor(&agent, &Cancel::new());
+        g.probe = |_, runner, _| {
+            let mut status = Status::default();
+            status.executor = runner.executor.clone();
+            status
+        };
+        assert_eq!(g.check_executor(&agent, &Cancel::new()).executor, agent.executor);
+        g.probe = |_, _, _| panic!("expected cached status");
+        g.check_executor(&agent, &Cancel::new());
     }
 
     #[test]

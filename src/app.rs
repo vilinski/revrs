@@ -312,20 +312,22 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     rep.compare_with(prior.iter().rev().find_map(|r| r.report.as_ref()));
     let rep = rep.above(cli.min_confidence);
 
-    // the manifest goes last: it is the marker that says this round ran, and a round that says so has
-    // to hold everything else already
-    arc.write(task::REPORT_FILE, rep.markdown().as_bytes())?;
-    arc.write(task::FINDINGS_FILE, rep.json().as_bytes())?;
-    let mut record = manifest(&cfg, &rep);
-    if let Some(identity) = key {
-        if crate::reuse::identity(cli, &rc, knobs, set, narrate)?.as_ref() != Some(&identity) {
-            return Err("review inputs changed during review".into());
-        }
-        let bytes = std::fs::read(arc.dir().join(task::FOUND_FILE)).map_err(|e| format!("read find snapshot: {e}"))?;
-        record["review_key"] = identity;
-        record["find_sha256"] = json!(crate::reuse::digest(&bytes));
-    }
-    arc.write(task::MANIFEST_FILE, (serde_json::to_string_pretty(&record).unwrap() + "\n").as_bytes())?;
+    save_results(
+        &rep,
+        |name, data| arc.write(name, data),
+        || {
+            let mut record = manifest(&cfg, &rep);
+            if let Some(identity) = key {
+                if crate::reuse::identity(cli, &rc, knobs, set, narrate)?.as_ref() != Some(&identity) {
+                    return Err("review inputs changed during review".into());
+                }
+                let bytes = std::fs::read(arc.dir().join(task::FOUND_FILE)).map_err(|e| format!("read find snapshot: {e}"))?;
+                record["review_key"] = identity;
+                record["find_sha256"] = json!(crate::reuse::digest(&bytes));
+            }
+            Ok(record)
+        },
+    )?;
     progress.finish(&rep);
 
     let gate = knobs.get("fail-on");
@@ -336,6 +338,18 @@ fn review(cli: &Cli, knobs: &Knobs, set: &Set) -> Result<i32, String> {
     };
     std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("report to stdout: {e}"))?;
     Ok(rep.exit_code(gate))
+}
+
+/// Build the manifest only after both reports are on disk.
+fn save_results(
+    rep: &Report,
+    mut write: impl FnMut(&str, &[u8]) -> Result<(), String>,
+    make_manifest: impl FnOnce() -> Result<Value, String>,
+) -> Result<(), String> {
+    write(task::REPORT_FILE, rep.markdown().as_bytes())?;
+    write(task::FINDINGS_FILE, rep.json().as_bytes())?;
+    let record = make_manifest()?;
+    write(task::MANIFEST_FILE, (serde_json::to_string_pretty(&record).unwrap() + "\n").as_bytes())
 }
 
 /// A comma-separated flag's values, trimmed, with the empty ones dropped.
@@ -627,4 +641,40 @@ fn init(set: &Set) -> Result<Value, String> {
         eprintln!("{} is customized, left unchanged", config.display());
     }
     Ok(json!({"dir": dir, "config": config, "files": files}))
+}
+
+#[test]
+fn archive_failure_stops_at_the_first_failed_write() {
+    let files = [task::REPORT_FILE, task::FINDINGS_FILE, task::MANIFEST_FILE];
+    for (index, failed) in files.iter().enumerate() {
+        let mut attempts = Vec::new();
+        let result = save_results(
+            &Report::default(),
+            |name, _| {
+                attempts.push(name.to_owned());
+                if name == *failed { Err(name.to_owned()) } else { Ok(()) }
+            },
+            || {
+                assert_eq!(*failed, task::MANIFEST_FILE);
+                Ok(json!({}))
+            },
+        );
+        assert_eq!(result.unwrap_err(), *failed);
+        assert_eq!(attempts, files[..=index]);
+    }
+}
+
+#[test]
+fn manifest_construction_failure_leaves_only_the_reports() {
+    let mut attempts = Vec::new();
+    let result = save_results(
+        &Report::default(),
+        |name, _| {
+            attempts.push(name.to_owned());
+            Ok(())
+        },
+        || Err("inputs changed".into()),
+    );
+    assert_eq!(result.unwrap_err(), "inputs changed");
+    assert_eq!(attempts, [task::REPORT_FILE, task::FINDINGS_FILE]);
 }

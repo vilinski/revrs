@@ -116,7 +116,7 @@ impl Review {
             no_check: true,
             ..Default::default()
         });
-        guard.clock = Box::new(move || now);
+        guard.clock = Box::new(SimClock(Mutex::new(now)));
         *guard.state.lock().unwrap() = self.state(&w.quota);
         let out = f(&guard);
         let st = guard.state.into_inner().unwrap();
