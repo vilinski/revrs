@@ -386,10 +386,10 @@ mod tests {
     #[test]
     fn grouping_merges_thin_directories_and_caps() {
         let list = vec![
-            f("1", "app/a/x.go", "major"),
-            f("2", "app/a/y.go", "minor"),
-            f("3", "app/b/z.go", "minor"),
-            f("4", "app/c/q.go", "minor"),
+            f("1", "app/a/x.rs", "major"),
+            f("2", "app/a/y.rs", "minor"),
+            f("3", "app/b/z.rs", "minor"),
+            f("4", "app/c/q.rs", "minor"),
             f("5", "README.md", "minor"),
             f("6", "", "minor"),
         ];
@@ -424,7 +424,7 @@ mod tests {
     #[test]
     fn verdicts_apply_and_silence_is_not_a_rejection() {
         let g = Group {
-            findings: vec![f("a", "x.go", "major"), f("b", "x.go", "major"), f("c", "x.go", "minor"), f("d", "x.go", "minor")],
+            findings: vec![f("a", "x.rs", "major"), f("b", "x.rs", "major"), f("c", "x.rs", "minor"), f("d", "x.rs", "minor")],
             ..Default::default()
         };
         let raw = r#"{"verdicts":[

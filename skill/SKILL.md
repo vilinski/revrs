@@ -212,7 +212,7 @@ For each finding you act on:
 1. Where the finding names a trigger, write the test for it first and watch it fail. A test written
    after the fix proves only that the fix passes it.
 2. Name the defect as a construct, grep for the construct (start from `evidence`), fix every occurrence.
-3. Enumerate the input space of what you touched — every enum value, struct field, branch, error
+3. Enumerate the input space of what you touched — every variant, field, branch, failure
    class — and make a test tell the cases apart.
 4. Re-read the finding: fix the mechanism it names, not the example it used.
 

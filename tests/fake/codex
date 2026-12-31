@@ -60,11 +60,11 @@ if '"groups"' in prompt:
     print("tokens used\n1,234", file=sys.stderr)
     sys.exit(0)
 answer = {"findings": [
-    {"file": "src/lock.go", "line": 3, "evidence": "mu.Lock()", "severity": "critical", "confidence": 60,
-     "title": "mutex stays locked when load fails", "body": "the error branch returns without unlocking", "fix": "", "lenses": ["adversarial"]},
-    {"file": "src/lock.go", "line": 7, "evidence": "retries := maxRetries * 2", "severity": "minor", "confidence": 40,
+    {"file": "src/lock.rs", "line": 3, "evidence": "File::create_new(LOCK)?;", "severity": "critical", "confidence": 60,
+     "title": "lock file stays behind when load fails", "body": "the error branch returns without removing it", "fix": "", "lenses": ["adversarial"]},
+    {"file": "src/lock.rs", "line": 7, "evidence": "let retries = max_retries * 2;", "severity": "minor", "confidence": 40,
      "title": "retry count doubles", "body": "invented", "fix": "", "lenses": ["adversarial"]},
-    {"file": "src/lock.go", "line": 5, "evidence": "return err", "severity": "minor", "confidence": 50, "kind": "question",
+    {"file": "src/lock.rs", "line": 5, "evidence": "return Err(err);", "severity": "minor", "confidence": 50, "kind": "question",
      "title": "is the caller expected to retry?", "body": "unclear from the code", "fix": "", "lenses": ["adversarial"]},
 ]}
 if refused == "prose":

@@ -61,7 +61,7 @@ if os.environ.get("FAKE_CLAUDE_GUARD"):
     sys.exit(1)
 
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "reading the scope"}]}})
-emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/w/src/lock.go"}}]}})
+emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/w/src/lock.rs"}}]}})
 
 if '"groups"' in schema:
     mode = os.environ.get("FAKE_DEDUPE", "")
@@ -86,8 +86,8 @@ elif '"verdicts"' in schema:
         else {"id": r["id"], "verdict": "confirmed", "reason": "traced"} for r in rows()]}
 else:
     answer = {"findings": [{
-        "file": "src/lock.go", "line": 99, "end_line": 0, "evidence": "mu.Lock()", "severity": "major", "confidence": 70,
-        "title": "lock is not released on the error path", "body": "an early return leaves mu held", "fix": "defer mu.Unlock()",
+        "file": "src/lock.rs", "line": 99, "end_line": 0, "evidence": "File::create_new(LOCK)?;", "severity": "major", "confidence": 70,
+        "title": "lock is not released on the error path", "body": "an early return leaves the lock file behind", "fix": "remove LOCK in a Drop guard",
         "lenses": ["bugs"]}]}
     if os.environ.get("FAKE_CLAUDE_EMPTY"):
         answer = {"findings": []}

@@ -363,9 +363,9 @@ mod tests {
     #[test]
     fn attribution_is_assigned_here_never_by_the_model() {
         let raw = r#"{"findings":[
-            {"id":"1","file":"a.go","line":3,"severity":"major","confidence":80,"title":"t","body":"b",
+            {"id":"1","file":"a.rs","line":3,"severity":"major","confidence":80,"title":"t","body":"b",
              "lenses":["bugs","made-up"],"sources":["a","b","c"],"verdict":"confirmed","kind":"question"},
-            {"file":"b.go","line":1,"severity":"minor","confidence":40,"title":"u","body":"c","lenses":[],"kind":"whatever"}]}"#;
+            {"file":"b.rs","line":1,"severity":"minor","confidence":40,"title":"u","body":"c","lenses":[],"kind":"whatever"}]}"#;
         let got = parse(&spec(), raw, std::path::Path::new("/w")).unwrap();
         assert_eq!(got[0].id, "bugs+impl-1");
         assert_eq!(got[0].sources, vec!["bugs+impl"]);
@@ -374,9 +374,9 @@ mod tests {
         assert_eq!(got[1].lenses, vec!["bugs", "impl"]);
         assert_eq!(got[1].kind, "");
         assert!(parse(&spec(), r#"{"findings":[]}"#, std::path::Path::new("/w")).unwrap().is_empty(), "an empty list is an answer");
-        let odd = r#"{"findings":[{"file":"./src/a.go","line":-4,"confidence":140,"also":["x:1"]},{"file":"/w/src/a.go"},{"file":" src\\a.go "}]}"#;
+        let odd = r#"{"findings":[{"file":"./src/a.rs","line":-4,"confidence":140,"also":["x:1"]},{"file":"/w/src/a.rs"},{"file":" src\\a.rs "}]}"#;
         let got = parse(&spec(), odd, std::path::Path::new("/w")).unwrap();
-        assert!(got.iter().all(|f| f.file == "src/a.go"), "one file, one spelling");
+        assert!(got.iter().all(|f| f.file == "src/a.rs"), "one file, one spelling");
         assert_eq!((got[0].line, got[0].confidence, got[0].also.len()), (0, 100, 0));
         assert!(parse(&spec(), r#"{"result":"something else"}"#, std::path::Path::new("/w")).is_err(), "another shape is not");
     }

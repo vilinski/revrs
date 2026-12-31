@@ -378,10 +378,10 @@ mod tests {
         assert!(feed(&[half, length, answer, stop]).0.structured.is_none());
         // a length that cut only a tool call leaves the next step free to answer
         let tool =
-            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed","input":{"filePath":"x","path":"a/b/c.go"}}}}"#;
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed","input":{"filePath":"x","path":"a/b/c.rs"}}}}"#;
         let (res, ev) = feed(&[tool, length, answer, stop]);
         assert!(res.structured.is_some());
-        assert_eq!(ev[0], (EvKind::Progress, "read b/c.go".into()));
+        assert_eq!(ev[0], (EvKind::Progress, "read b/c.rs".into()));
         assert!(feed(&[answer, stop, r#"{"type":"error","error":{"type":"X","message":""}}"#]).0.structured.is_none());
     }
 

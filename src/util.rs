@@ -254,8 +254,8 @@ mod tests {
 
     #[test]
     fn tool_args_fold_case_and_shorten_paths() {
-        let v = serde_json::json!({"Path": "/a/b/c/d.go"});
-        assert_eq!(tool_arg(&v), "c/d.go");
+        let v = serde_json::json!({"Path": "/a/b/c/d.rs"});
+        assert_eq!(tool_arg(&v), "c/d.rs");
         let v = serde_json::json!({"description": "x", "command": "ls\n -la"});
         assert_eq!(tool_arg(&v), "ls -la");
     }

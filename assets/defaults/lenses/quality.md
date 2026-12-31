@@ -1,5 +1,5 @@
 ---
-description: style, over-engineering, error handling and accidental duplication in code that already works
+description: style, over-engineering, failure handling and accidental duplication in code that already works
 ---
 ## Lens: quality
 
@@ -16,11 +16,11 @@ Look for:
   implementation, a layer that passes its argument through untouched, a settings object for two options
 - generality for a case that does not exist — an extension point nothing extends, a fallback that
   cannot trigger, a second implementation kept beside the one actually used
-- errors discarded with no reason given, an empty failure branch, a default
+- failures discarded with no reason given, an empty failure branch, a default
   value returned after a failure without a word about it
-- an error returned bare where the caller cannot tell which operation failed, or wrapped so the
-  original can no longer be inspected
-- a failure raised inside a background thread, task or goroutine that nothing outside it can observe
+- a failure passed on so that the caller cannot tell which operation failed, or converted so that the
+  original cause is lost
+- a failure inside background work that nothing outside it can observe
 - duplication the change introduces: a block pasted with one value changed, or logic the repository
   already provides. Cite the existing copy so the finding is actionable
 
@@ -28,5 +28,5 @@ Duplication is often deliberate and right. Two occurrences are not yet a pattern
 setup to stay readable, and repetition that keeps two modules from depending on each other is buying
 something real. Flag it only when you can name the shared form and show it costs nothing.
 
-Leave alone: an intentional discard that says why, a stateless type grouping methods, generated files,
+Leave alone: an intentional discard that says why, a stateless grouping of functions, generated files,
 and test code written plainly on purpose.

@@ -334,10 +334,10 @@ mod tests {
         assert_eq!((out.open_questions.len(), out.open_questions[0].confidence), (1, 40));
         assert!(m.also.is_empty(), "members at one location add nothing");
         let mut far = inputs.clone();
-        (far[0].file, far[0].line) = ("caller.go".into(), 7);
-        (far[1].file, far[1].line) = ("def.go".into(), 40);
+        (far[0].file, far[0].line) = ("caller.rs".into(), 7);
+        (far[1].file, far[1].line) = ("def.rs".into(), 40);
         let (out, _) = apply(&groups(r#"{"groups":[{"ids":["a-1","b-1"],"bucket":"finding"}]}"#), &far);
-        assert_eq!((out.findings[0].location(), out.findings[0].also.clone()), ("def.go:40".to_string(), vec!["caller.go:7".to_string()]));
+        assert_eq!((out.findings[0].location(), out.findings[0].also.clone()), ("def.rs:40".to_string(), vec!["caller.rs:7".to_string()]));
     }
 
     #[test]
@@ -372,9 +372,9 @@ mod tests {
     fn a_model_is_asked_only_when_two_sources_meet_in_a_file() {
         let at = |id: &str, src: &str, file: &str| Finding { file: file.into(), ..f(id, src, "major", 70) };
         assert!(!overlap(&[]));
-        assert!(!overlap(&[at("a-1", "a", "x.go"), at("a-2", "a", "x.go")]), "one source cannot corroborate itself");
-        assert!(!overlap(&[at("a-1", "a", "x.go"), at("b-1", "b", "y.go")]));
-        assert!(overlap(&[at("a-1", "a", "x.go"), at("b-1", "b", "y.go"), at("b-2", "b", "x.go")]));
+        assert!(!overlap(&[at("a-1", "a", "x.rs"), at("a-2", "a", "x.rs")]), "one source cannot corroborate itself");
+        assert!(!overlap(&[at("a-1", "a", "x.rs"), at("b-1", "b", "y.rs")]));
+        assert!(overlap(&[at("a-1", "a", "x.rs"), at("b-1", "b", "y.rs"), at("b-2", "b", "x.rs")]));
         assert!(overlap(&[at("a-1", "a", ""), at("b-1", "b", "")]), "file-less points from two panelists may be one point");
     }
 

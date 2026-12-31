@@ -62,11 +62,11 @@ Answer three questions:
    Name the fix, then say how far it reaches: does it stay at the finding's own site, or does it edit
    shared code, alter a signature, restructure control flow, or change what callers elsewhere see? Set
    that against the consequence question 2 already made you name. A minor whose fix reaches well beyond its own site
-   is immaterial too — touching working code across a package to correct something barely anyone
+   is immaterial too — touching working code across a module to correct something barely anyone
    suffers from is how a nit becomes a regression.
 
    **This is a comparison, not a checklist, and reach alone never decides it.** Most real fixes add a
-   branch: an error that was dropped is now checked, a nil is now guarded, a boundary is now correct.
+   branch: a failure that was ignored is now handled, an absent value is now guarded, a boundary is now correct.
    Those change control flow and are exactly what a minor finding usually is — confirm them. Question 2
    has already established that someone suffers the consequence, so a fix proportionate to it is worth
    making however small the defect. Dismiss only when the cost genuinely outweighs what question 2

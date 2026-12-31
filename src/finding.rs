@@ -627,7 +627,7 @@ impl Report {
 }
 
 /// Titlecases a severity for a section heading, by char so a non-ASCII value from a schema-less
-/// executor is not cut mid-rune.
+/// executor is not cut mid-character.
 fn heading(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -794,35 +794,35 @@ mod tests {
 
     #[test]
     fn fingerprint_ignores_line_and_spacing() {
-        let mut a = f("1", "a.go", 10, MAJOR, "t");
-        a.evidence = "if  x == nil {".into();
-        let mut b = f("2", "a.go", 42, MINOR, "other words");
-        b.evidence = "if x == nil {".into();
+        let mut a = f("1", "a.rs", 10, MAJOR, "t");
+        a.evidence = "if  x.is_none() {".into();
+        let mut b = f("2", "a.rs", 42, MINOR, "other words");
+        b.evidence = "if x.is_none() {".into();
         assert_eq!(a.fingerprint(), b.fingerprint());
-        b.file = "b.go".into();
+        b.file = "b.rs".into();
         assert_ne!(a.fingerprint(), b.fingerprint());
     }
 
     #[test]
     fn round_comparison() {
         let prior = json!({"findings":[
-            {"file":"a.go","line":3,"severity":"major","title":"lock is not released on the error path"},
-            {"file":"b.go","line":9,"severity":"minor","title":"stale comment"}]});
+            {"file":"a.rs","line":3,"severity":"major","title":"lock is not released on the error path"},
+            {"file":"b.rs","line":9,"severity":"minor","title":"stale comment"}]});
         let mut rep = Report {
-            findings: vec![f("x", "a.go", 5, MAJOR, "the lock is not released on error path"), f("y", "c.go", 1, MINOR, "new thing")],
+            findings: vec![f("x", "a.rs", 5, MAJOR, "the lock is not released on error path"), f("y", "c.rs", 1, MINOR, "new thing")],
             ..Default::default()
         };
         rep.compare_with(Some(&prior));
         assert_eq!(rep.findings[0].status, "recurring");
         assert_eq!(rep.findings[1].status, "new");
         assert_eq!(rep.gone.len(), 1);
-        assert_eq!(rep.gone[0].file, "b.go");
+        assert_eq!(rep.gone[0].file, "b.rs");
         assert!(!rep.findings[0].fp.is_empty());
 
         // two earlier findings on one line, both still there: neither is reported as gone
         let twin = |title: &str| {
-            let mut t = f("t", "a.go", 3, MAJOR, title);
-            t.evidence = "mu.Lock()".into();
+            let mut t = f("t", "a.rs", 3, MAJOR, title);
+            t.evidence = "mu.lock()".into();
             t
         };
         let prior = json!({"findings": [twin("lock held across the call"), twin("lock taken twice")]});
@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn gate_and_compact() {
-        let mut rep = Report { findings: vec![f("m", "z.go", 1, MINOR, "nit"), f("j", "a.go", 2, MAJOR, "bug")], ..Default::default() };
+        let mut rep = Report { findings: vec![f("m", "z.rs", 1, MINOR, "nit"), f("j", "a.rs", 2, MAJOR, "bug")], ..Default::default() };
         rep.findings[1].body = "explained".into();
         rep.findings[0].body = "long minor body".into();
         assert_eq!((rep.exit_code(MINOR), rep.exit_code(MAJOR), rep.exit_code(CRITICAL)), (1, 1, 0));
@@ -870,7 +870,7 @@ mod tests {
 
     #[test]
     fn a_moved_agent_shows_in_compact_and_markdown() {
-        let mut rep = Report { findings: vec![f("j", "a.go", 2, MAJOR, "bug")], ..Default::default() };
+        let mut rep = Report { findings: vec![f("j", "a.rs", 2, MAJOR, "bug")], ..Default::default() };
         rep.sources.agents = vec![
             SourceStat { name: "bugs".into(), executor: "claude".into(), raised: 1, ..Default::default() },
             SourceStat {
@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn blocks_drop_empty_fields() {
-        let mut a = f("a-1", "x.go", 0, MAJOR, "t");
+        let mut a = f("a-1", "x.rs", 0, MAJOR, "t");
         a.anchor = "ok".into();
         let line = verify_block(&[a.clone()]);
         assert!(line.contains("\"line\":0") && !line.contains("fix") && line.contains("\"anchor\":\"ok\"") && !line.contains("sources"));

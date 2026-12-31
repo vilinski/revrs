@@ -259,8 +259,8 @@ mod tests {
         assert!(st.res.tokens > 0);
         assert!(crate::finding::answered(st.res.structured.as_deref().unwrap(), crate::finding::Stage::Find));
         let ev = events.lock().unwrap();
-        assert!(ev.iter().any(|(k, t)| *k == EvKind::Activity && t.starts_with("Sizing stream.go")), "deltas are joined per step");
-        assert!(ev.iter().any(|(k, t)| *k == EvKind::Progress && t == "run_command wc -l stream.go"));
+        assert!(ev.iter().any(|(k, t)| *k == EvKind::Activity && t.starts_with("Sizing stream.rs")), "deltas are joined per step");
+        assert!(ev.iter().any(|(k, t)| *k == EvKind::Progress && t == "run_command wc -l stream.rs"));
         assert!(!ev.iter().any(|(_, t)| t.contains("\"findings\"")), "the answer is not a log line");
     }
 

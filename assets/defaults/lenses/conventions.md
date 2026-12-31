@@ -8,22 +8,21 @@ suggesting a library: you are finding where the change departs from what the cod
 rules already settled.
 
 Read the project's convention and design documents first, and two or three neighbouring files in each
-package the change touches. Every finding cites its authority — the rule it breaks, or a file and line
+module the change touches. Every finding cites its authority — the rule it breaks, or a file and line
 showing the pattern it contradicts. A finding with no citation is a preference; leave it out.
 
 Look for:
 
-- organization: code in the wrong package, a new grab-bag package of miscellaneous helpers, a function
-  called only from one type's methods left standalone, a test file split away from the source file it
-  covers
-- dependencies constructed inline where the neighbours inject them, and new package-level mutable state
-  in code that had none
-- an interface or trait shaped unlike the codebase's own: wider than its neighbours, declared where
+- organization: code in the wrong module, a new grab-bag module of miscellaneous helpers, a helper
+  placed away from the only code that uses it, a test placed where the project does not keep its tests
+- dependencies constructed inline where the neighbours inject them, and new global mutable state in code
+  that had none
+- an abstraction shaped unlike the codebase's own: wider than its neighbours, declared where
   the others are not, or abstract where the code around it is concrete
 - a surface that exists only for tests — a public symbol, constructor, setter or accessor with no
   caller outside the tests. Run the search, and put what it returned in the finding
-- error wrapping, logging, naming, parameter count and control flow that contradict what the same
-  package does everywhere else
+- failure handling, logging, naming, parameter count and control flow that contradict what the same
+  module does everywhere else
 - an old function, type or field kept for compatibility after every caller in the repository moved to
   its replacement
 - an approach or a review decision this project already settled, being re-opened without saying so

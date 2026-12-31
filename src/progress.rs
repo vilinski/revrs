@@ -160,8 +160,8 @@ mod tests {
             vec![
                 Event::new(p::K_STARTED, "bugs", "bugs, impl"),
                 Event::new(p::K_ACTIVITY, "bugs", "reading the diff"),
-                Event::new(p::K_PROGRESS, "bugs", "Read a.go"),
-                Event::new(p::K_PROGRESS, "bugs", "Read b.go"),
+                Event::new(p::K_PROGRESS, "bugs", "Read a.rs"),
+                Event::new(p::K_PROGRESS, "bugs", "Read b.rs"),
                 Event::new(p::K_STATE, "bugs", "model: x"),
                 Event::new(p::K_RETRIED, "bugs", "agent bugs stalled"),
                 Event::new(p::K_FINDINGS, "bugs", ""),

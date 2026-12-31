@@ -129,8 +129,8 @@ elif '"verdicts"' in schema:
         else {"id": r["id"], "verdict": "confirmed", "reason": "verified by agy"} for r in rows()]}
 else:
     answer = {"findings": [{
-        "file": "src/lock.go", "line": 3, "end_line": 0, "evidence": "mu.Lock()", "severity": "major", "confidence": 75,
-        "title": "lock is not released on error", "body": "early return leaves mu locked", "fix": "defer mu.Unlock()",
+        "file": "src/lock.rs", "line": 3, "end_line": 0, "evidence": "File::create_new(LOCK)?;", "severity": "major", "confidence": 75,
+        "title": "lock is not released on error", "body": "early return leaves the lock file behind", "fix": "remove LOCK in a Drop guard",
         "lenses": ["bugs"]}]}
 
 emit({

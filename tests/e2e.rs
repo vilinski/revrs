@@ -16,8 +16,8 @@ impl Bench {
         std::fs::create_dir_all(root.join("repo/src")).unwrap();
         std::fs::create_dir_all(root.join("cfg")).unwrap();
         std::fs::write(
-            root.join("repo/src/lock.go"),
-            "package lock\n\nmu.Lock()\nif err := load(); err != nil {\n\treturn err\n}\nmu.Unlock()\n",
+            root.join("repo/src/lock.rs"),
+            "use std::fs::{self, File};\nfn refresh() -> std::io::Result<()> {\n    File::create_new(LOCK)?;\n    if let Err(err) = load() {\n        return Err(err);\n    }\n    fs::remove_file(LOCK)\n}\n",
         )
         .unwrap();
         Bench { root }
@@ -170,7 +170,7 @@ fn two_rounds_merge_verify_and_compare() {
     let prompt = b.artifact("02/prompts/agents/bugs.md");
     assert!(prompt.contains("Prior rounds for this task") && prompt.contains("Re-evaluate everything independently"));
     assert!(
-        prompt.contains("1 findings (1 critical, 0 major, 0 minor)") && !prompt.contains("mutex stays locked"),
+        prompt.contains("1 findings (1 critical, 0 major, 0 minor)") && !prompt.contains("lock file stays behind"),
         "counts, never findings text"
     );
 

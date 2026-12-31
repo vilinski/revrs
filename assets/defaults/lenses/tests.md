@@ -23,7 +23,7 @@ Look for:
 - concurrency added by the change with nothing exercising it concurrently, under a race detector where the toolchain has one
 - assertions on which internal calls happened where the observable result is what actually matters
 - names and structure that fight the project's own: a generic test name, several scenarios crammed into
-  one body where the neighbours use subtests, a stub written against the project's convention for them
+  one body where the neighbours keep them apart, a stub written against the project's convention for them
 - one uncovered path that is reachable in real use, fails in a way someone notices, and whose symptom
   you can state. Never an inventory of uncovered branches
 

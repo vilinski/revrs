@@ -126,39 +126,39 @@ mod tests {
     fn anchors() {
         let dir = std::env::temp_dir().join(format!("revrs-anchor-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/a.go"), "package a\n\nfunc f() {\n\tif x == nil {\n\t\treturn\n\t}\n}\n\tif x == nil {\n").unwrap();
+        std::fs::write(dir.join("src/a.rs"), "mod a;\n\nfn f() {\n\tif x.is_none() {\n\t\treturn;\n\t}\n}\n\tif x.is_none() {\n").unwrap();
 
-        let mut f = finding("src/a.go", 4, "if x == nil {");
+        let mut f = finding("src/a.rs", 4, "if x.is_none() {");
         check(&dir, &mut f);
         assert_eq!((f.anchor.as_str(), f.line), (OK, 4));
 
         // a quote found in two places, neither at the claimed line, moves nothing
-        let mut f = finding("src/a.go", 6, "if x == nil {");
+        let mut f = finding("src/a.rs", 6, "if x.is_none() {");
         check(&dir, &mut f);
         assert_eq!((f.anchor.as_str(), f.line), (AMBIGUOUS, 6));
         // the claimed line is one of several occurrences: anchored
-        let mut f = finding("src/a.go", 8, "if x == nil {");
+        let mut f = finding("src/a.rs", 8, "if x.is_none() {");
         check(&dir, &mut f);
         assert_eq!((f.anchor.as_str(), f.line), (OK, 8));
 
-        let mut f = finding("src/a.go", 40, "if x == nil {\n  return");
+        let mut f = finding("src/a.rs", 40, "if x.is_none() {\n  return;");
         f.end_line = 42;
         check(&dir, &mut f);
         assert_eq!((f.anchor.as_str(), f.line, f.end_line), (MOVED, 4, 6));
 
-        let mut f = finding("src/a.go", 4, "if y == nil {");
+        let mut f = finding("src/a.rs", 4, "if y.is_none() {");
         check(&dir, &mut f);
         assert_eq!((f.anchor.as_str(), f.line), (UNANCHORED, 4));
 
-        for (file, want) in [("src/gone.go", MISSING), ("../../../etc/passwd", MISSING), ("", "")] {
+        for (file, want) in [("src/gone.rs", MISSING), ("../../../etc/passwd", MISSING), ("", "")] {
             let mut f = finding(file, 1, "root");
             check(&dir, &mut f);
             assert_eq!(f.anchor, want, "{file}");
         }
-        let mut f = finding("src/a.go", 0, "package a");
+        let mut f = finding("src/a.rs", 0, "mod a;");
         check(&dir, &mut f);
         assert_eq!((f.anchor.as_str(), f.line), (OK, 0), "a file-level finding keeps line 0");
-        let mut list = [finding("src/a.go", 4, "if x == nil {"), finding("src/a.go", 1, ""), finding("nope", 1, "x")];
+        let mut list = [finding("src/a.rs", 4, "if x.is_none() {"), finding("src/a.rs", 1, ""), finding("nope", 1, "x")];
         let t = check_all(&dir, list.iter_mut());
         assert_eq!(t, Tally { ok: 1, missing: 1, ..Default::default() });
         let _ = std::fs::remove_dir_all(&dir);
